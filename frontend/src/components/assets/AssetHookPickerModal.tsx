@@ -59,7 +59,17 @@ const AssetHookPickerModal: React.FC<{
       rawById.current = new Map(usable.map((o) => [o.id, o] as const));
       setGroups(
         Array.from(byAsset.entries())
-          .map(([key, rows]) => ({ key, label: key === 'none' ? '未挂素材' : key, rows }))
+          .map(([key, rows]) => {
+            // 2026-11-29 用户口径「不要只是一个编号，把后面的标题也带上」：
+            // 组标题＝素材号｜素材标题（截 18 字防长标题撑爆组头）；行仍是成片文件名
+            const title = usable.find((o) => (o.asset_code || 'none') === key)?.asset_title ?? null;
+            const short = title ? (title.length > 18 ? `${title.slice(0, 18)}…` : title) : null;
+            return {
+              key,
+              label: key === 'none' ? '未挂素材' : `${key}｜${short || '未命名'}`,
+              rows,
+            };
+          })
           .sort((a, b) => (a.label > b.label ? 1 : -1)),
       );
     } catch (e) {
