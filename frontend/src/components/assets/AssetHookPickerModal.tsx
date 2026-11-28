@@ -1,7 +1,7 @@
-import React, { useCallback, useEffect, useState } from 'react';
-import { Alert, Button, Modal, Space, Spin, Table, Tag, Typography, message } from 'antd';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Alert, Button, Modal, Segmented, Space, Spin, Tag, Typography, message } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
-import { assetApi, type AssetOutput } from '../../api/assets';
+import { assetApi, type AssetOutput, type AssetOutputPreviewResult } from '../../api/assets';
 import { durationText } from './AssetBits';
 import GroupedPicker, { type PickerGroup, type PickerRow } from './GroupedPicker';
 
@@ -33,10 +33,14 @@ const AssetHookPickerModal: React.FC<{
   const [busy, setBusy] = useState(false);
 
   const [groups, setGroups] = useState<PickerGroup[]>([]);
-  const fetchRows = useCallback(async () => {
+  const rawById = useRef(new Map<string, AssetOutput>());
+  // 11-29 用户口径：① 成片要能**预览**（像成片墙一样点开就播）② 能筛「本人的」成片
+  const [ownerView, setOwnerView] = useState<'all' | 'me'>('all');
+  const [preview, setPreview] = useState<{ output: AssetOutput; url: string } | null>(null);
+  const fetchRows = useCallback(async (owner: 'all' | 'me' = 'all') => {
     setLoading(true);
     try {
-      const data = await assetApi.listOutputs({ limit: 300 });
+      const data = await assetApi.listOutputs({ limit: 300, owner });
       // 交付包/文案文件不是视频；没有 file_key 的复制不了
       // 11-29 用户口径：按归属素材分组展示，不平铺（与拼接弹窗同一规矩）
       const usable = (data.items || []).filter((o) => o.kind !== 'package' && o.kind !== 'copy' && !!o.file_key);
@@ -52,6 +56,7 @@ const AssetHookPickerModal: React.FC<{
           disabled: existingOutputIds.includes(o.id),
         });
       });
+      rawById.current = new Map(usable.map((o) => [o.id, o] as const));
       setGroups(
         Array.from(byAsset.entries())
           .map(([key, rows]) => ({ key, label: key === 'none' ? '未挂素材' : key, rows }))
@@ -68,12 +73,14 @@ const AssetHookPickerModal: React.FC<{
   useEffect(() => {
     if (open) {
       setPicked([]);
-      void fetchRows();
+      void fetchRows(ownerView);
     }
-  }, [open, fetchRows]);
+  }, [open, ownerView, fetchRows]);
 
   const existing = new Set(existingOutputIds);
-  const pickedRows = groups.flatMap((g) => g.rows).filter((r) => picked.includes(r.id));
+  const allRows = useMemo(() => groups.flatMap((g) => g.rows), [groups]);
+  const rowsById = useMemo(() => new Map(allRows.map((r) => [r.id, rawById.current.get(r.id)] as const)), [allRows]);
+  const pickedRows = allRows.filter((r) => picked.includes(r.id));
   const tooLong = pickedRows.some((r) => (r.duration ?? 0) > 10);
 
   const add = async () => {
@@ -144,6 +151,15 @@ const AssetHookPickerModal: React.FC<{
             description="要短钩子就去成片墙挑短的，或先确认成品时长变长是可接受的。"
           />
         )}
+        <Space size={8} style={{ marginBottom: 8 }}>
+          <Segmented
+            size="small"
+            value={ownerView}
+            onChange={(v) => setOwnerView(v as 'all' | 'me')}
+            options={[{ label: '全部', value: 'all' }, { label: '本人的', value: 'me' }]}
+          />
+          <Text type="secondary" style={{ fontSize: 12 }}>点「预览」直接看片再决定加不加</Text>
+        </Space>
         <GroupedPicker
           groups={groups}
           loading={loading}
@@ -151,8 +167,43 @@ const AssetHookPickerModal: React.FC<{
           selectedIds={picked}
           onSelectionChange={setPicked}
           height={300}
+          extraColumn={{
+            title: '预览',
+            width: 84,
+            render: (row) => (
+              <Button
+                size="small"
+                type="link"
+                style={{ padding: 0 }}
+                onClick={async () => {
+                  const out = rowsById.get(row.id);
+                  if (!out) return;
+                  try {
+                    const res = await assetApi.previewOutput(out.id) as AssetOutputPreviewResult;
+                    setPreview({ output: out, url: res.url });
+                  } catch (e) {
+                    message.error((e as Error).message || '预览打不开');
+                  }
+                }}
+              >
+                预览
+              </Button>
+            ),
+          }}
           emptyText="成片墙还没有可当钩子的成片"
         />
+        <Modal
+          open={!!preview}
+          title={preview?.output.file_name || '预览'}
+          width={720}
+          footer={null}
+          onCancel={() => setPreview(null)}
+          destroyOnClose
+        >
+          {preview && (
+            <video src={preview.url} controls autoPlay style={{ width: '100%', maxHeight: 460, background: '#000' }} />
+          )}
+        </Modal>
         {!!existingOutputIds.length && (
           <Text type="secondary" style={{ fontSize: 12 }}>
             灰掉的 {existingOutputIds.length} 条已经在钩子里了，不会重复加。

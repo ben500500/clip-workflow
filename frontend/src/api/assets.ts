@@ -797,6 +797,21 @@ export interface AssetOutputAsHookResult {
   message: string;
 }
 
+/** GET /assets/slice-history-picker 的响应（项目 → 剧集 → 两类历史） */
+export interface AssetSliceHistoryPickerResult {
+  groups: {
+    project_id: string | null;
+    project_name: string;
+    episodes: {
+      episode_id: string;
+      episode_title: string;
+      slices: { id: string; label: string; duration: number | null; resolution: string | null; created_at: string }[];
+      candidates: { id: string; label: string; duration: number | null; score: number | null; clip_type: string | null; created_at: string }[];
+    }[];
+  }[];
+  message: string;
+}
+
 /** 成片墙分组清单的一行（两级视图第一级，2026-11-07 用户口径） */
 export interface AssetOutputGroup {
   /** asset 模式＝素材 id；batch 模式＝批次 id（未挂批次＝"none"） */
@@ -3254,6 +3269,10 @@ export const assetApi = {
    * 失败整批 502 点名第几条。为什么要复制不引用：raw-preview 白名单不放 `asset/`
    * （引用则悬停预览 400），且删成片连桶对象删（引用＝给切片任务埋雷）。
    */
+  /** 「转去拼接 · 再加一段」的分组数据源（项目 → 剧集 → 切片历史＋选点历史；无权项目整组隐藏） */
+  sliceHistoryPicker: (limitProjects?: number) =>
+    client.get('/assets/slice-history-picker', { params: { limit_projects: limitProjects } }) as Promise<AssetSliceHistoryPickerResult>,
+
   outputsAsHook: (outputIds: string[]) =>
     client.post('/assets/outputs/as-hook', { output_ids: outputIds }) as Promise<AssetOutputAsHookResult>,
 
