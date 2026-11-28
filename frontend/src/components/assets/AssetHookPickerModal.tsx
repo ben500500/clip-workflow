@@ -2,7 +2,8 @@ import React, { useCallback, useEffect, useState } from 'react';
 import { Alert, Button, Modal, Space, Spin, Table, Tag, Typography, message } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
 import { assetApi, type AssetOutput } from '../../api/assets';
-import { durationText } from '../assets/AssetBits';
+import { durationText } from './AssetBits';
+import GroupedPicker, { type PickerGroup, type PickerRow } from './GroupedPicker';
 
 const { Text } = Typography;
 
@@ -26,24 +27,44 @@ const AssetHookPickerModal: React.FC<{
   onAdd: (items: { key: string; name: string; output_id: string }[]) => void;
   onClose: () => void;
 }> = ({ open, existingOutputIds, onAdd, onClose }) => {
-  const [rows, setRows] = useState<AssetOutput[]>([]);
+
   const [loading, setLoading] = useState(false);
   const [picked, setPicked] = useState<string[]>([]);
   const [busy, setBusy] = useState(false);
 
+  const [groups, setGroups] = useState<PickerGroup[]>([]);
   const fetchRows = useCallback(async () => {
     setLoading(true);
     try {
       const data = await assetApi.listOutputs({ limit: 300 });
-      // 交付包/文案文件不是视频；没有 file_key 的拼不了也复制不了
-      setRows((data.items || []).filter((o) => o.kind !== 'package' && o.kind !== 'copy' && !!o.file_key));
+      // 交付包/文案文件不是视频；没有 file_key 的复制不了
+      // 11-29 用户口径：按归属素材分组展示，不平铺（与拼接弹窗同一规矩）
+      const usable = (data.items || []).filter((o) => o.kind !== 'package' && o.kind !== 'copy' && !!o.file_key);
+      const byAsset = new Map<string, PickerRow[]>();
+      usable.forEach((o) => {
+        const key = o.asset_code || 'none';
+        if (!byAsset.has(key)) byAsset.set(key, []);
+        byAsset.get(key)!.push({
+          id: o.id,
+          label: o.file_name || o.id.slice(0, 8),
+          duration: o.duration,
+          resolution: o.resolution,
+          disabled: existingOutputIds.includes(o.id),
+        });
+      });
+      setGroups(
+        Array.from(byAsset.entries())
+          .map(([key, rows]) => ({ key, label: key === 'none' ? '未挂素材' : key, rows }))
+          .sort((a, b) => (a.label > b.label ? 1 : -1)),
+      );
     } catch (e) {
       message.error((e as Error).message || '成片列表读取失败');
-      setRows([]);
+      setGroups([]);
     } finally {
       setLoading(false);
     }
-  }, []);
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [JSON.stringify(existingOutputIds)]);
   useEffect(() => {
     if (open) {
       setPicked([]);
@@ -52,7 +73,7 @@ const AssetHookPickerModal: React.FC<{
   }, [open, fetchRows]);
 
   const existing = new Set(existingOutputIds);
-  const pickedRows = picked.map((id) => rows.find((r) => r.id === id)).filter((r): r is AssetOutput => !!r);
+  const pickedRows = groups.flatMap((g) => g.rows).filter((r) => picked.includes(r.id));
   const tooLong = pickedRows.some((r) => (r.duration ?? 0) > 10);
 
   const add = async () => {
@@ -123,22 +144,14 @@ const AssetHookPickerModal: React.FC<{
             description="要短钩子就去成片墙挑短的，或先确认成品时长变长是可接受的。"
           />
         )}
-        <Table
-          rowKey="id"
-          size="small"
+        <GroupedPicker
+          groups={groups}
           loading={loading}
-          columns={columns}
-          dataSource={rows}
-          pagination={{ pageSize: 8, size: 'small', showSizeChanger: false }}
-          rowSelection={{
-            type: 'checkbox',
-            selectedRowKeys: picked,
-            getCheckboxProps: (r) => ({ disabled: existing.has(r.id) }),
-            onChange: (keys) => setPicked(keys.map(String)),
-            preserveSelectedRowKeys: true,
-          }}
-          locale={{ emptyText: loading ? <Spin size="small" /> : '成片墙还没有可当钩子的成片' }}
-          scroll={{ y: 320 }}
+          mode="checkbox"
+          selectedIds={picked}
+          onSelectionChange={setPicked}
+          height={300}
+          emptyText="成片墙还没有可当钩子的成片"
         />
         {!!existingOutputIds.length && (
           <Text type="secondary" style={{ fontSize: 12 }}>
