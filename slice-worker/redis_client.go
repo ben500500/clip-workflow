@@ -697,6 +697,9 @@ type SliceTask struct {
 	// 钩子显式分配表（可选，真分片二期后端预排；JSON 数组字符串，按输出序给出
 	// 每个成品用的钩子下标。Worker 原样透传给引擎 --hook-assignments）
 	HookAssignments string `json:"hook_assignments"`
+	// 外部素材接缝转场开关（可选，用户自主控制，默认关=硬切+流拷贝快路径；
+	// 开=接缝 xfade 叠化、全片重编码。Worker 透传给引擎 --hook-transition）
+	HookTransition bool `json:"hook_transition_enabled"`
 	// 输出档位（可选，后端透传；Worker 透传给引擎 --output-tier 参数，高分辨率/高 fps 素材降档提速）
 	OutputTier     string     `json:"output_tier"`
 	Output         TaskOutput `json:"output"`

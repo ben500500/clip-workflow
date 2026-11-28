@@ -442,6 +442,7 @@ async def _apply_compat_migrations():
         # 任务内真分片（2026-11-28，docs/1128-工程方案-v2）：分片行指向聚合父行，
         # 父行与历史行 NULL 天然兼容；shard_index/shard_total 非分片行 = NULL。
         # 部分索引在下方单独建（create_all 不给已存在表补索引）。
+        ("slice_tasks", "hook_transition_enabled", "BOOLEAN NOT NULL DEFAULT FALSE"),
         ("slice_tasks", "parent_task_id", "UUID"),
         ("slice_tasks", "shard_index", "INTEGER"),
         ("slice_tasks", "shard_total", "INTEGER"),

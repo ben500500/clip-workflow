@@ -242,6 +242,9 @@ class SliceTask(Base):
     hook_mix_output_count = Column(Integer, nullable=True)
     # 钩子拼接位置：head（默认，[封面][钩子][本体]）/ tail（[封面][本体][钩子]）；重试时保留
     hook_position = Column(String(10), nullable=True)
+    # 外部素材接缝转场开关（2026-11-28 用户需求）：默认 False=硬切+流拷贝快路径；
+    # 落列使重试/分片行保留用户选择
+    hook_transition_enabled = Column(Boolean, nullable=False, server_default="false")
     # 输出档位（original/auto/1080p/720p/480p）：高分辨率/高 fps 素材降档提速；重试时保留
     output_tier = Column(String(20), nullable=True)
     # Remotion 混剪增强配置（可选，整包 JSON：enabled/template/intro/outro/transition_frames/
