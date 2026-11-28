@@ -8,6 +8,7 @@ import type { UploadFile } from 'antd/es/upload/interface';
 import { assetApi } from '../../api/assets';
 import type { AssetConcatOrder, AssetConcatResult, AssetItem } from '../../api/assets';
 import { variantsApi } from '../../api/variants';
+import GroupedPicker, { type PickerGroup, type PickerRow } from './GroupedPicker';
 import type { SliceOutputListItem } from '../../api/variants';
 import { AssetStatusTag, MonoText, durationText } from './AssetBits';
 
@@ -42,13 +43,14 @@ const AssetComposeModal: React.FC<Props> = ({ open, asset, onClose, onDone }) =>
 
   // 素材库候选
   const [assetKeyword, setAssetKeyword] = useState('');
-  const [assetRows, setAssetRows] = useState<AssetItem[]>([]);
+
   const [assetLoading, setAssetLoading] = useState(false);
   const [pickedAssetId, setPickedAssetId] = useState<string | null>(null);
 
   // 切片产物候选
+  const [assetGroups, setAssetGroups] = useState<PickerGroup[]>([]);
   const [sliceKeyword, setSliceKeyword] = useState('');
-  const [sliceRows, setSliceRows] = useState<SliceOutputListItem[]>([]);
+  const [sliceGroups, setSliceGroups] = useState<PickerGroup[]>([]);
   const [sliceLoading, setSliceLoading] = useState(false);
   const [pickedSliceId, setPickedSliceId] = useState<string | null>(null);
 
@@ -66,16 +68,39 @@ const AssetComposeModal: React.FC<Props> = ({ open, asset, onClose, onDone }) =>
   const [busy, setBusy] = useState(false);
   const [result, setResult] = useState<AssetConcatResult | null>(null);
 
+  // 11-29 用户口径：选择列表必须分组展示（按项目/批次），不能一股脑平铺。
+  // 素材按批次分组；切片产物按项目分组（数据原生 project→episodes→outputs）。
   const fetchAssets = useCallback(
     async (kw: string) => {
       setAssetLoading(true);
       try {
-        const data = await assetApi.listAssets({
-          keyword: kw || undefined,
-          // 没文件的（链接素材还没回源）拼不了，但别把它藏起来——一线要先知道是这条、要去解析
-          page_size: 50,
+        const [data, batches] = await Promise.all([
+          assetApi.listAssets({
+            keyword: kw || undefined,
+            // 没文件的（链接素材还没回源）拼不了，但别把它藏起来——一线要先知道是这条、要去解析
+            page_size: 200,
+          }),
+          assetApi.listBatches({ limit: 200 }),
+        ]);
+        const batchLabel: Record<string, string> = {};
+        (batches.items || []).forEach((b) => { batchLabel[b.id] = `${b.code} · ${b.name || '未命名'}`; });
+        const byBatch = new Map<string, PickerRow[]>();
+        (data.items || []).filter((i) => i.id !== excludeId).forEach((a) => {
+          const key = a.batch_id || 'none';
+          if (!byBatch.has(key)) byBatch.set(key, []);
+          byBatch.get(key)!.push({
+            id: a.id,
+            label: `${a.code}·${a.title || a.file_name || '未命名'}`,
+            duration: a.duration ?? null,
+            resolution: a.resolution ?? null,
+            disabled: !a.file_key,
+          });
         });
-        setAssetRows((data.items || []).filter((i) => i.id !== excludeId));
+        setAssetGroups(
+          Array.from(byBatch.entries())
+            .map(([key, rows]) => ({ key, label: key === 'none' ? '未挂批次' : batchLabel[key] || key.slice(0, 8), rows }))
+            .sort((a, b) => (a.label > b.label ? 1 : -1)),
+        );
       } catch (e) {
         message.error((e as Error).message || '加载素材列表失败');
       } finally {
@@ -88,12 +113,26 @@ const AssetComposeModal: React.FC<Props> = ({ open, asset, onClose, onDone }) =>
   const fetchSlices = useCallback(async (kw: string) => {
     setSliceLoading(true);
     try {
-      const data = await variantsApi.listSliceOutputs({ keyword: kw || undefined, page_size: 100 });
-      const flat = (data.groups || [])
-        .flatMap((g) => g.episodes || [])
-        .flatMap((ep) => ep.outputs || [])
-        .filter((o) => !!o.file_key);
-      setSliceRows(flat);
+      const data = await variantsApi.listSliceOutputs({ keyword: kw || undefined, page_size: 200 });
+      const k = (kw || '').trim().toLowerCase();
+      setSliceGroups(
+        (data.groups || [])
+          .map((g) => {
+            const rows: PickerRow[] = [];
+            (g.episodes || []).forEach((ep) => {
+              (ep.outputs || []).filter((o) => !!o.file_key).forEach((o) => {
+                rows.push({
+                  id: o.id,
+                  label: `${ep.episode_title}｜${o.file_name || o.id.slice(0, 8)}`,
+                  duration: o.duration,
+                  resolution: o.resolution,
+                });
+              });
+            });
+            return { key: g.project_id || g.project_name, label: g.project_name || '未挂项目', rows };
+          })
+          .filter((g) => g.rows.length && (!k || g.rows.some((r) => String(r.label).toLowerCase().includes(k)))),
+      );
     } catch (e) {
       message.error((e as Error).message || '加载切片产物失败');
     } finally {
@@ -118,18 +157,19 @@ const AssetComposeModal: React.FC<Props> = ({ open, asset, onClose, onDone }) =>
 
   const second: { id: string; label: string; ready: boolean; hint?: string } = useMemo(() => {
     if (sourceTab === 'asset') {
-      const row = assetRows.find((a) => a.id === pickedAssetId) || null;
-      const ok = !!row && !!row.file_key;
+      // PickerRow 只有展示字段；ready/hint 已在行的 disabled 里表达，这里从行上取不到了，
+      // 重新查一次素材行拿 file_key（量小，一条）
+      const row = assetGroups.flatMap((g) => g.rows).find((a) => a.id === pickedAssetId) || null;
       return {
         id: row?.id || '',
-        label: row ? `${row.code}·${row.title || row.file_name || '未命名'}` : '未选',
-        ready: ok,
-        hint: row && !row.file_key ? '这条是链接素材，库里没有原片文件（先「查视频时长」把文件取回来，或改用文件素材）' : undefined,
+        label: row ? String(row.label) : '未选',
+        ready: !!row && !row.disabled,
+        hint: row && row.disabled ? '这条是链接素材，库里没有原片文件（先「查视频时长」把文件取回来，或改用文件素材）' : undefined,
       };
     }
     if (sourceTab === 'slice') {
-      const row = sliceRows.find((s) => s.id === pickedSliceId) || null;
-      return { id: row?.id || '', label: row?.file_name || '未选', ready: !!row };
+      const row = sliceGroups.flatMap((g) => g.rows).find((r) => r.id === pickedSliceId) || null;
+      return { id: row?.id || '', label: String(row?.label || '未选'), ready: !!row };
     }
     return {
       id: localAsset?.id || '',
@@ -137,7 +177,7 @@ const AssetComposeModal: React.FC<Props> = ({ open, asset, onClose, onDone }) =>
       ready: !!localAsset && !!localAsset.file_key,
       hint: localAsset ? undefined : '先上传本地文件（会作为一条新素材入库）',
     };
-  }, [sourceTab, assetRows, pickedAssetId, sliceRows, pickedSliceId, localAsset]);
+  }, [sourceTab, assetGroups, pickedAssetId, sliceGroups, pickedSliceId, localAsset]);
 
   const uploadLocal = async () => {
     if (!localFile) {
@@ -306,22 +346,15 @@ const AssetComposeModal: React.FC<Props> = ({ open, asset, onClose, onDone }) =>
                       <Button size="small" style={{ marginLeft: 8 }} onClick={() => fetchAssets(assetKeyword)}>
                         搜索
                       </Button>
-                      <Spin spinning={assetLoading}>
-                        <Table
-                          rowKey="id"
-                          size="small"
-                          dataSource={assetRows}
-                          columns={assetColumns}
-                          scroll={{ y: 220, x: 620 }}
-                          pagination={false}
-                          rowSelection={{
-                            type: 'radio',
-                            selectedRowKeys: pickedAssetId ? [pickedAssetId] : [],
-                            onChange: (keys) => setPickedAssetId((keys[0] as string) || null),
-                            getCheckboxProps: (row) => ({ disabled: !row.file_key }),
-                          }}
-                        />
-                      </Spin>
+                      <GroupedPicker
+                        groups={assetGroups}
+                        loading={assetLoading}
+                        mode="radio"
+                        selectedIds={pickedAssetId ? [pickedAssetId] : []}
+                        onSelectionChange={(ids) => setPickedAssetId(ids[0] || null)}
+                        height={220}
+                        emptyText="没有可选素材"
+                      />
                     </>
                   ),
                 },
@@ -343,22 +376,15 @@ const AssetComposeModal: React.FC<Props> = ({ open, asset, onClose, onDone }) =>
                       <Button size="small" style={{ marginLeft: 8 }} onClick={() => fetchSlices(sliceKeyword)}>
                         搜索
                       </Button>
-                      <Spin spinning={sliceLoading}>
-                        <Table
-                          rowKey="id"
-                          size="small"
-                          dataSource={sliceRows}
-                          columns={sliceColumns}
-                          scroll={{ y: 220, x: 560 }}
-                          pagination={false}
-                          locale={{ emptyText: '没有切片产物（去重工作台切过的才会出现在这里）' }}
-                          rowSelection={{
-                            type: 'radio',
-                            selectedRowKeys: pickedSliceId ? [pickedSliceId] : [],
-                            onChange: (keys) => setPickedSliceId((keys[0] as string) || null),
-                          }}
-                        />
-                      </Spin>
+                      <GroupedPicker
+                        groups={sliceGroups}
+                        loading={sliceLoading}
+                        mode="radio"
+                        selectedIds={pickedSliceId ? [pickedSliceId] : []}
+                        onSelectionChange={(ids) => setPickedSliceId(ids[0] || null)}
+                        height={220}
+                        emptyText="没有切片产物（去重工作台切过的才会出现在这里）"
+                      />
                     </>
                   ),
                 },
