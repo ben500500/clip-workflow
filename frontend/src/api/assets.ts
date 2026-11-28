@@ -463,6 +463,8 @@ export interface AssetOutput {
   downloaded_at: string | null;
   /** 批 K（素材墙）：归属素材编号 / 生产单钩子号，卡片标注用 */
   asset_code: string | null;
+  /** 2026-11-29 钩子挑选弹窗：分组标题要带素材标题（纯编号一线认不出是哪部剧） */
+  asset_title?: string | null;
   /** A′：投产人显示名（拼接产物 production_id NULL＝公共） */
   owner_name?: string | null;
   /** 批 AA：投产人用户 id（公共拼接产物＝null）；墙「上传人」下拉候选用它 */

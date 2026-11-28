@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
-  Alert, Button, Empty, Input, Modal, Segmented, Space, Table, Tag, Tooltip, Typography, message,
+  Alert, Button, Empty, Input, Modal, Space, Table, Tag, Tooltip, Typography, message,
 } from 'antd';
 import { ArrowDownOutlined, ArrowUpOutlined, DeleteOutlined } from '@ant-design/icons';
 import {
@@ -82,32 +82,29 @@ const OutputComposeModal: React.FC<{
   const hit = (keyword: string, ...fields: (string | null | undefined)[]) =>
     !keyword || fields.some((f) => (f || '').toLowerCase().includes(keyword.toLowerCase()));
 
-  const fetchGroups = useCallback(async (source: SegSource, keyword: string) => {
+  const fetchGroups = useCallback(async (keyword: string) => {
     setLoading(true);
     setPickedId(null);
     try {
-      let out: PickerGroup[] = [];
-      // 11-29 用户口径二轮：素材库/成片页签撤下，「再加一段」只要切片相关的两类历史——
-      // 切片历史 + 选点历史，按项目分组（数据源＝素材后端新口 slice-history-picker，
-      // 经共享 nginx 主前端也能直达；数据隔离沿用切片线，无权项目整组隐藏）。
+      // 11-29 用户口径三轮：只要一个「切片产物」列表，选点历史/切片历史作为**分组**
+      // 直接摆在里面（每项目两组，选点在前），不再分页签——翻一下就都在
       const data = await assetApi.sliceHistoryPicker(40);
-      out = (data.groups || []).map((g) => {
-        const rows: PickerRow[] = [];
+      const out: PickerGroup[] = [];
+      (data.groups || []).forEach((g) => {
+        const cand: PickerRow[] = [];
+        const slc: PickerRow[] = [];
         (g.episodes || []).forEach((ep) => {
-          if (source === 'slice') {
-            (ep.slices || []).forEach((x) => rows.push({
-              id: x.id, label: x.label, duration: x.duration, resolution: x.resolution,
-            }));
-          } else {
-            (ep.candidates || []).forEach((x) => rows.push({
-              id: x.id, label: `${x.label}${x.score != null ? `（分 ${x.score}）` : ''}`,
-              duration: x.duration, resolution: null,
-            }));
-          }
+          (ep.candidates || []).forEach((x) => cand.push({
+            id: x.id, label: `${x.label}${x.score != null ? `（分 ${x.score}）` : ''}`,
+            duration: x.duration, resolution: null,
+          }));
+          (ep.slices || []).forEach((x) => slc.push({
+            id: x.id, label: x.label, duration: x.duration, resolution: x.resolution,
+          }));
         });
-        return { key: g.project_id || g.project_name, label: g.project_name, rows };
-      }).filter((g) => g.rows.length);
-      // 搜索：组内条目过滤，空组整组隐藏（kw 在已加载范围过滤）
+        if (cand.length) out.push({ key: `${g.project_id}:cand`, label: `选点历史｜${g.project_name}`, rows: cand });
+        if (slc.length) out.push({ key: `${g.project_id}:slice`, label: `切片历史｜${g.project_name}`, rows: slc });
+      });
       const k = keyword.trim().toLowerCase();
       setGroups(
         k
@@ -127,31 +124,32 @@ const OutputComposeModal: React.FC<{
 
   useEffect(() => {
     if (!open) return;
-    void fetchGroups(tab, '');
+    void fetchGroups('');
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, tab]);
+  }, [open]);
 
   const addPicked = () => {
-    const flat = groups.flatMap((g) => g.rows);
-    const r = flat.find((x) => x.id === pickedId);
-    if (!r) return;
+    const g = groups.find((gg) => gg.rows.some((x) => x.id === pickedId));
+    const r = g && g.rows.find((x) => x.id === pickedId);
+    if (!g || !r) return;
     if (segs.length >= 3) {
       message.warning('最多拼 3 段');
       return;
     }
+    const src: SegSource = g.key.endsWith(':cand') ? 'candidate' : 'slice';
     setSegs((prev) => [
       ...prev,
       {
-        key: `${tab}:${r.id}`,
-        source: tab,
+        key: `${src}:${r.id}`,
+        source: src,
         id: r.id,
-        label: `${SOURCE_LABEL[tab]}·${String(r.label).replace(/^(素材|切片|成片)·/, '')}`,
+        label: `${SOURCE_LABEL[src]}·${String(r.label).replace(/^.*?｜/, '')}`,
         duration: r.duration,
         resolution: r.resolution,
       },
     ]);
     setPickedId(null);
-    setGroups((prev) => prev.map((g) => ({ ...g, rows: g.rows.filter((x) => x.id !== r.id) })));
+    setGroups((prev) => prev.map((gg) => ({ ...gg, rows: gg.rows.filter((x) => x.id !== r.id) })));
   };
 
   const move = (idx: number, delta: number) => {
@@ -294,17 +292,6 @@ const OutputComposeModal: React.FC<{
               pagination={false}
             />
           )}
-          <div>
-            <Segmented
-              value={tab}
-              onChange={(v) => setTab(v as SegSource)}
-              options={[
-                { label: '切片历史', value: 'slice' },
-                { label: '选点历史', value: 'candidate' },
-              ]}
-              disabled={full}
-            />
-          </div>
           {full ? (
             <Alert type="warning" showIcon message="已经 3 段了，先移除一段再加" />
           ) : (
@@ -317,7 +304,7 @@ const OutputComposeModal: React.FC<{
                   value={kw}
                   onChange={(e) => {
                     setKw(e.target.value);
-                    void fetchGroups(tab, e.target.value);
+                    void fetchGroups(e.target.value);
                   }}
                 />
                 <Button
@@ -329,9 +316,9 @@ const OutputComposeModal: React.FC<{
                 >
                   加为一段
                 </Button>
-                <Tooltip title={tab === 'slice' ? '切片历史按项目分组，行里带剧集' : '选点候选按项目分组；拼接时按区间把源片切出来'}>
+                <Tooltip title="选点历史＝短剧切片里跑过选点的候选（拼接时按区间把源片切出来）；切片历史＝已经切出来的成品段。都按项目分组。">
                   <Text type="secondary" style={{ fontSize: 12 }}>
-                    {tab === 'slice' ? '按项目分组' : '按项目分组（选点区间）'}
+                    按项目分组：选点历史＋切片历史
                   </Text>
                 </Tooltip>
               </Space>
