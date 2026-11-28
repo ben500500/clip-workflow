@@ -15822,3 +15822,274 @@ def test_mirror_twin_adopts_candidate():
         assert row["carrier"]["audit_status"] == "pending"
 
     _run(_scenario())
+
+
+_wall_calls: list = []
+
+
+async def _wall_fake_concat(paths, target, out_path):
+    """墙口用例的 concat_segments 替身（签名与真函数一致：paths/target/out_path）。"""
+    _wall_calls.append({"paths": list(paths), "target": dict(target)})
+    with open(out_path, "wb") as fh:
+        fh.write(b"fake composed mp4 bytes")
+    return None
+
+
+# ═════════════════════════════════════════════════════════════════════════════════════
+#  墙口「转去拼接」＋ 豆包成片当钩子（2026-11-28，接力包 1128-asset-output-compose §5）
+#
+#  设计核心三条（全部读码核过，别当注释删）：
+#  · segments 路径与老三件互斥；顺序＝列表顺序，order 忽略；
+#  · 锚点素材＝第一段能解析出素材者（output 段取它挂的素材）；`stage_compose` 只在
+#    所有段同素材且没有切片段时点亮——跨素材组装替谁宣称完成都是假的；
+#  · 墙口**绝不写** `composed_from_output_id`（回收自动拼的幂等键，写了自动拼漏拼）
+#    和 `compose_meta`（组合导出矩阵按它数格数，写了统计虚高）。
+# ═════════════════════════════════════════════════════════════════════════════════════
+
+def _wall_patched(probe_side_effects):
+    """墙口桩：与老路径用例同一组替身，probe_media 的 side_effect 数量按段数+1 给。"""
+    return (
+        patch("app.api.assets.download_to_file", AsyncMock(return_value=True)),
+        patch("app.services.asset_compose_service.probe_media",
+              AsyncMock(side_effect=probe_side_effects)),
+        patch("app.services.asset_compose_service.concat_segments", _wall_fake_concat),
+        patch("app.api.assets.upload_file_from_path", AsyncMock(return_value=True)),
+    )
+
+
+def test_concat_segments_wall_path_composes_and_never_pollutes_auto_concat():
+    """墙口 segments 路径四件事：output/slice 混拼成功、锚点＝第一段素材、
+    跨素材不点亮 stage_compose、**不写幂等键与统计指纹**。"""
+    _run(_bootstrap())
+
+    VERT = {"duration": 10.08, "width": 720, "height": 1280, "fps": "25/1", "has_audio": True}
+    SLICE_SPEC = {"duration": 6.0, "width": 1280, "height": 720, "fps": "30/1", "has_audio": False}
+    OUT = {"duration": 16.08, "width": 720, "height": 1280, "fps": "25/1", "has_audio": True}
+
+    async def _file_asset(client, hm, name):
+        with patch("app.api.assets.upload_file_from_path", AsyncMock(return_value=True)), \
+             patch("app.api.assets._ffprobe_duration", lambda p: 10.08):
+            resp = await client.post(
+                "/api/assets/upload/batch",
+                files=[("files", (name, VIDEO_BYTES, "video/mp4"))],
+                headers=hm,
+            )
+        assert resp.status_code == 201, resp.text
+        return resp.json()["items"][0]
+
+    async def _seed_output(client, hm, asset_id, *, kind="doubao_raw", name="豆包成片A.mp4"):
+        """造一条成片墙产物（kind=doubao_raw，落 raw 桶 asset/board/）。"""
+        async with dbmod.async_session_factory() as s:
+            row = AssetOutput(
+                asset_id=uuid.UUID(asset_id), kind=kind,
+                file_key=f"asset/board/{name}", file_name=name,
+                bucket=settings.MINIO_BUCKET_RAW, duration=10.08, resolution="720x1280",
+            )
+            s.add(row)
+            await s.commit()
+            return str(row.id)
+
+    async def _seed_slice():
+        async with dbmod.async_session_factory() as s:
+            project = Project(name="墙口拼接项目", created_by=None)
+            s.add(project)
+            await s.flush()
+            episode = Episode(project_id=project.id, title="第1集")
+            s.add(episode)
+            await s.flush()
+            task = SliceTask(episode_id=episode.id, status="completed")
+            s.add(task)
+            await s.flush()
+            out = SliceOutput(task_id=task.id, file_key="slices/w/clip2.mp4",
+                              file_name="clip2.mp4", duration=6.0, resolution="1280x720")
+            s.add(out)
+            await s.commit()
+            return str(out.id)
+
+    async def _scenario():
+        client, h = await _client_and_headers()
+        hm = h["material"]
+        a = await _file_asset(client, hm, "锚点素材.mp4")
+        out_id = await _seed_output(client, hm, a["id"])
+        slice_id = await _seed_slice()
+        _wall_calls.clear()
+
+        # 1) segments=[成片, 切片产物]：锚点＝成片挂的素材 a；第一段决定画幅
+        ps = _wall_patched([VERT, SLICE_SPEC, OUT])
+        with ps[0], ps[1], ps[2], ps[3]:
+            resp = await client.post("/api/assets/concat", json={
+                "segments": [
+                    {"source": "output", "id": out_id},
+                    {"source": "slice", "id": slice_id},
+                ],
+            }, headers=hm)
+        assert resp.status_code == 201, resp.text
+        body = resp.json()
+        assert body["via"] == "wall" and body["order"] is None, body
+        assert body["segments"][0].startswith("成片·"), body
+        assert body["resolution"] == "720x1280", "画幅＝排在最前那段（成片 720x1280）"
+        assert body["asset_id"] == a["id"], "产物必须挂在锚点素材名下"
+        assert _wall_calls and _wall_calls[0]["target"]["width"] == 720
+
+        row = (await _rows(AssetOutput, AssetOutput.kind == "composed"))[-1]
+        assert row.asset_id == uuid.UUID(a["id"])
+        # 防污染双断言：自动拼的幂等键与矩阵的格数指纹，墙口一个都不许写
+        assert row.composed_from_output_id is None, "写了幂等键＝自动拼会漏拼"
+        assert row.compose_meta is None, "写了 compose_meta＝矩阵格数虚高"
+        # 跨素材（成片挂 a + 切片段无归属）→ 不点亮任何素材的 stage_compose
+        asset_row = await _row_of(AssetItem, a["id"])
+        assert asset_row.stage_compose != "success", (
+            "跨素材组装不许替素材宣称 compose 完成"
+        )
+        # 审计：via=wall + 段标签列表（给对账用，不写幂等键）
+        audits = [x for x in await _rows(AuditLog, AuditLog.action == "asset.concat")
+                  if (x.after or {}).get("via") == "wall"]
+        assert len(audits) == 1 and audits[0].after["anchor_asset"] == a["id"]
+        assert audits[0].after["stage_compose_written"] is False
+        assert len(audits[0].after["segments"]) == 2
+
+        # 2) 三段全成片（同素材）→ 点亮 stage_compose 并推 ready；默认名「{素材号}_拼」
+        _wall_calls.clear()
+        ps = _wall_patched([VERT, VERT, VERT, OUT])
+        with ps[0], ps[1], ps[2], ps[3]:
+            resp2 = await client.post("/api/assets/concat", json={
+                "segments": [
+                    {"source": "output", "id": out_id},
+                    {"source": "output", "id": out_id},
+                    {"source": "output", "id": out_id},
+                ],
+            }, headers=hm)
+        assert resp2.status_code == 201, resp2.text
+        body2 = resp2.json()
+        assert body2["stage_compose_written"] is True and len(body2["segments"]) == 3
+        asset_row2 = await _row_of(AssetItem, a["id"])
+        assert asset_row2.stage_compose == "success", "三段同素材，该点亮"
+        assert asset_row2.status == "ready", "拼完该推到 ready"
+        row2 = (await _rows(AssetOutput, AssetOutput.kind == "composed"))[-1]
+        assert row2.file_name and "_拼" in row2.file_name, f"默认名＝素材号_拼：{row2.file_name}"
+
+        # 3) 全是切片产物 → 400（没有锚点素材可挂）
+        r3 = await client.post("/api/assets/concat", json={
+            "segments": [{"source": "slice", "id": slice_id}, {"source": "slice", "id": slice_id}],
+        }, headers=hm)
+        assert r3.status_code == 400 and "至少一段要来自素材库或成片墙" in r3.json()["detail"], r3.text
+
+        # 4) 交付包/副本不是视频 → 400 点名 kind
+        pkg_id = await _seed_output(client, hm, a["id"], kind="package", name="交付包.zip")
+        r4 = await client.post("/api/assets/concat", json={
+            "segments": [{"source": "output", "id": pkg_id}, {"source": "output", "id": out_id}],
+        }, headers=hm)
+        assert r4.status_code == 400 and "交付包/副本" in r4.json()["detail"], r4.text
+
+        # 5) 两形态混传 → 400；缺参 → 400（都别把垃圾带进 ffmpeg）
+        r5a = await client.post("/api/assets/concat", json={
+            "asset_id": a["id"], "second_source": "asset", "second_id": a["id"],
+            "segments": [{"source": "output", "id": out_id}, {"source": "output", "id": out_id}],
+        }, headers=hm)
+        assert r5a.status_code == 400 and "互斥" in r5a.json()["detail"], r5a.text
+        r5b = await client.post("/api/assets/concat", json={"title": "只有名字"}, headers=hm)
+        assert r5b.status_code == 400 and "参数缺失" in r5b.json()["detail"], r5b.text
+        # 单段也不行（MIN_SEGMENTS=2 同时是引擎护栏）
+        r5c = await client.post("/api/assets/concat", json={
+            "segments": [{"source": "output", "id": out_id}],
+        }, headers=hm)
+        assert r5c.status_code == 400 and "2～3 段" in r5c.json()["detail"], r5c.text
+
+        # 6) 老路径回归：老三件照常（via=legacy），互不干扰
+        _wall_calls.clear()
+        ps = _wall_patched([VERT, SLICE_SPEC, OUT])
+        with ps[0], ps[1], ps[2], ps[3]:
+            r6 = await client.post("/api/assets/concat", json={
+                "asset_id": a["id"], "second_source": "slice", "second_id": slice_id,
+            }, headers=hm)
+        assert r6.status_code == 201, r6.text
+        assert r6.json()["via"] == "legacy" and r6.json()["order"] == "asset_first"
+        old_audits = [x for x in await _rows(AuditLog, AuditLog.action == "asset.concat")
+                      if (x.after or {}).get("via") == "wall"]
+        assert len(old_audits) == 2, "老路径不该再产 via=wall 的审计"
+        await client.aclose()
+
+    _run(_scenario())
+
+
+def test_outputs_as_hook_copies_into_hook_prefix_and_rejects_non_video():
+    """as-hook：服务端同桶复制（不落盘不转码）、package/copy 拒、404、重选生成新 key。"""
+    _run(_bootstrap())
+
+    async def _scenario():
+        client, h = await _client_and_headers()
+        hm = h["material"]
+
+        async def _file_asset(client, hm, name):
+            with patch("app.api.assets.upload_file_from_path", AsyncMock(return_value=True)), \
+                 patch("app.api.assets._ffprobe_duration", lambda p: 10.08):
+                resp = await client.post(
+                    "/api/assets/upload/batch",
+                    files=[("files", (name, VIDEO_BYTES, "video/mp4"))],
+                    headers=hm,
+                )
+            assert resp.status_code == 201, resp.text
+            return resp.json()["items"][0]
+
+        a = await _file_asset(client, hm, "钩子来源素材.mp4")
+        async with dbmod.async_session_factory() as s:
+            rows = [
+                AssetOutput(
+                    asset_id=uuid.UUID(a["id"]), kind="doubao_raw",
+                    file_key=f"asset/board/豆包{i}.mp4", file_name=f"豆包{i}.mp4",
+                    bucket=settings.MINIO_BUCKET_RAW, duration=8.0, resolution="720x1280",
+                )
+                for i in (1, 2)
+            ]
+            s.add_all(rows)
+            pkg = AssetOutput(
+                asset_id=uuid.UUID(a["id"]), kind="package",
+                file_key="asset/packages/p.zip", file_name="p.zip",
+                bucket=settings.MINIO_BUCKET_RAW,
+            )
+            s.add(pkg)
+            await s.commit()
+            id1, id2, pkg_id = str(rows[0].id), str(rows[1].id), str(pkg.id)
+
+        copies = []
+
+        class _FakeMinio:
+            def copy_object(self, bucket, key, src):
+                copies.append({"bucket": bucket, "key": key,
+                               "src_bucket": src.bucket_name, "src_key": src.object_name})
+
+        # ⚠️ 所有请求都收在同一个 patch 块里：as-hook 每次调用都会真走 copy_object，
+        # patch 只包第一个请求的话，r2 会拿真客户端去连本机 9000（首跑实测）。
+        with patch("app.api.assets.get_minio_client", lambda: _FakeMinio()):
+            r = await client.post(
+                "/api/assets/outputs/as-hook",
+                json={"output_ids": [id1, id2]}, headers=hm)
+            assert r.status_code == 200, r.text
+            items = r.json()["items"]
+            assert len(items) == 2 and all(x["file_key"].startswith("hook/") for x in items)
+            assert items[0]["file_key"].endswith("豆包1.mp4") and items[0]["duration"] == 8.0
+            assert len(copies) == 2
+            assert copies[0]["src_bucket"] == settings.MINIO_BUCKET_RAW
+            assert copies[0]["src_key"] == "asset/board/豆包1.mp4"
+            assert copies[0]["key"] != copies[1]["key"], "同一批两条各自复制到新 key，不互覆盖"
+
+            # 再点一次同一支 → 生成**新** key（不覆盖上一条）
+            r2 = await client.post("/api/assets/outputs/as-hook", json={"output_ids": [id1]}, headers=hm)
+            assert r2.status_code == 200 and r2.json()["items"][0]["file_key"] != items[0]["file_key"]
+
+            # 负面：package 当不了钩子；不存在的 404；空/超量 400（校验在 copy 前短路）
+            r3 = await client.post("/api/assets/outputs/as-hook", json={"output_ids": [pkg_id]}, headers=hm)
+            assert r3.status_code == 400 and "当不了钩子" in r3.json()["detail"], r3.text
+            r4 = await client.post("/api/assets/outputs/as-hook", json={"output_ids": [str(uuid.uuid4())]}, headers=hm)
+            assert r4.status_code == 404, r4.text
+            r5 = await client.post("/api/assets/outputs/as-hook", json={"output_ids": []}, headers=hm)
+            assert r5.status_code == 400 and "勾选" in r5.json()["detail"], r5.text
+            r6 = await client.post(
+                "/api/assets/outputs/as-hook",
+                json={"output_ids": [id1] * 11}, headers=hm)
+            assert r6.status_code == 400 and "最多加 10 条" in r6.json()["detail"], r6.text
+            # 不写审计：加钩子不是交付动作
+            assert not await _rows(AuditLog, AuditLog.action == "asset.output.as_hook")
+        await client.aclose()
+
+    _run(_scenario())

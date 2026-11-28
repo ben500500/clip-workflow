@@ -2514,16 +2514,32 @@ export type AssetConcatOrder = 'asset_first' | 'second_first';
 export type AssetConcatSecondSource = 'asset' | 'slice';
 
 /** POST /assets/concat —— 两段直拼，不选点、不剪切 */
+/**
+ * `segments` 路径的单段（2026-11-28 成片墙「转去拼接」）。
+ * source 与老路径的 second_source 同一张词表；传了 segments 就按**列表顺序**拼，order 忽略。
+ */
+export interface AssetConcatSegment {
+  source: AssetConcatSecondSource | 'output';
+  /** 该来源的行 id（asset_items.id / slice_outputs.id / asset_outputs.id） */
+  id: string;
+}
+
 export interface AssetConcatRequest {
-  /** A 段：产物挂在这条素材名下，stage_compose 也写它 */
-  asset_id: string;
-  second_source: AssetConcatSecondSource;
+  /** 老路径 A 段：产物挂在这条素材名下，stage_compose 也写它。**与 segments 二选一** */
+  asset_id?: string;
+  second_source?: AssetConcatSecondSource;
   /** asset_items.id 或 slice_outputs.id */
-  second_id: string;
+  second_id?: string;
+  /**
+   * 新路径（墙口）：2～3 段按列表顺序拼。锚点素材＝第一段能解析出素材的那一段；
+   * stage_compose 只在所有段同素材且没有切片段时点亮。
+   */
+  segments?: AssetConcatSegment[];
+  /** 仅老路径生效 */
   order?: AssetConcatOrder;
   /** 可选：挂回某条生产单；不传就是无主产物（拼接不强制要有生产单） */
   production_id?: string | null;
-  /** 产物文件名前缀，默认用素材编号 */
+  /** 产物文件名前缀；segments 路径默认「第一段的素材号_拼」 */
   title?: string | null;
 }
 
@@ -2540,12 +2556,30 @@ export interface AssetConcatResult {
   file_size: number | null;
   /** 实际产出画幅，如 720x1280 —— 由排在最前那段决定 */
   resolution: string | null;
-  /** 拼完后的素材状态（通常从 composing 收敛到 ready） */
+  /** 拼完后的素材状态（通常从 composing 收敛到 ready；跨素材组装不动任何素材） */
   asset_status: AssetStatus;
-  order: AssetConcatOrder;
-  /** 两段的可读标签，按实际拼接顺序排 */
+  /** 仅老路径回；segments 路径顺序就是列表顺序，回 null */
+  order: AssetConcatOrder | null;
+  /** 各段的可读标签，按实际拼接顺序排 */
   segments: string[];
+  /** wall＝成片墙 segments 路径；legacy＝老三件 */
+  via: 'wall' | 'legacy';
+  /** 本次有没有把某条素材的 stage_compose 点亮（跨素材组装＝false） */
+  stage_compose_written: boolean;
   elapsed_seconds: number;
+  message: string;
+}
+
+/** POST /assets/outputs/as-hook 的响应（复制到 hook/ 的每条一个 key） */
+export interface AssetOutputAsHookResult {
+  items: {
+    output_id: string;
+    /** 已是 hook/ 前缀的新 key，原成片不受影响 */
+    file_key: string;
+    file_name: string;
+    duration: number | null;
+    resolution: string | null;
+  }[];
   message: string;
 }
 
@@ -3332,6 +3366,14 @@ export const assetApi = {
   // 那时后端其实还在跑、前端先报超时。上限与后端 autoclip 的 900s 同口径（同一个常量）。
   concat: (data: AssetConcatRequest) =>
     client.post('/assets/concat', data, { timeout: MODEL_WAIT_TIMEOUT }) as Promise<AssetConcatResult>,
+
+  /**
+   * 把成片墙勾选的豆包成片**复制**进 `hook/` 前缀（MinIO 服务端同桶复制，不落盘不转码），
+   * 返回的 file_key 可直接塞进切片详情的 hookVideoKeys——之后它就是一条普通钩子。
+   * 服务端校验：1～10 条、存在、有 file_key、kind ∉ (package, copy)；失败整批 502 并点名第几条。
+   */
+  outputsAsHook: (outputIds: string[]) =>
+    client.post('/assets/outputs/as-hook', { output_ids: outputIds }) as Promise<AssetOutputAsHookResult>,
 
   // 素材详情：含全部文案候选、生产单、反推任务与反推文案稿正文
   getAsset: (assetId: string) =>

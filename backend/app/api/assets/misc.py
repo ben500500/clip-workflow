@@ -160,9 +160,12 @@ from app.services.minio_service import (
     download_file,
     download_to_file,
     extra_ca_bundle_path,
+    get_minio_client,
     get_presigned_url,
     upload_file_from_path,
 )
+from minio.commonconfig import CopySource
+from minio.error import S3Error
 from app.services.asset_serializers import (  # noqa: E402 — god file 外移的序列化组
     _serialize_batch,
     _serialize_category,
@@ -11850,6 +11853,81 @@ def _compose_brief(o: AssetOutput) -> Optional[Dict[str, Any]]:
     }
 
 
+class OutputsAsHookRequest(BaseModel):
+    """`POST /assets/outputs/as-hook` 的入参：把成片墙选中的豆包成片复制成切片钩子。"""
+
+    output_ids: List[str] = Field(..., description="成片墙勾选的产物 id（1～10 条，顺序＝加入顺序）")
+
+
+@router.post("/assets/outputs/as-hook")
+async def outputs_as_hook(
+    data: OutputsAsHookRequest,
+    current_user: Annotated[User, Depends(require_roles(*_PROD_ROLES))],
+    db: AsyncSession = Depends(get_db),
+):
+    """成片墙勾选的豆包成片 → **复制**进 `hook/` 前缀，返回可直接当切片钩子的 key 列表。
+
+    为什么是「复制」不是「引用」（1128 设计 §4，三条都是读码核过的）：
+    1. `GET /slice/raw-preview` 的白名单只有 badge/hook/subtitle/raw-footage——
+       直接引用 `asset/board/...` 的 key，钩子的悬停预览当场 400；
+    2. 成片墙的「删除」是连桶对象一起删的——引用等于给未来的切片任务埋一颗
+       「某天悄悄下载失败」的雷；
+    3. 钩子在切片时本来就要按成品档位重转一遍，copy 一份（MinIO 服务端复制，
+       不落本机磁盘、不转码）不损画质也不多花时间。
+
+    校验（任一条不过整批不动）：1～10 条、每条存在、有 file_key、
+    `kind ∉ (package, copy)`——交付包/副本不是视频。不写审计：这不是交付动作，
+    也不改任何台账字段（返回的 key 只进前端本页暂存，提交切片时才落库）。
+    失败整批 502 并点名是第几条——半成品的 key 列表对一线毫无意义。
+    """
+    if not data.output_ids:
+        raise HTTPException(status_code=400, detail="请先在成片墙勾选要当钩子的成片")
+    if len(data.output_ids) > 10:
+        raise HTTPException(status_code=400, detail=f"一次最多加 10 条钩子（收到 {len(data.output_ids)}）——分两次来")
+
+    rows: List[AssetOutput] = []
+    for i, raw_id in enumerate(dict.fromkeys(data.output_ids), start=1):
+        row = (
+            await db.execute(
+                select(AssetOutput).where(AssetOutput.id == _as_uuid(raw_id, "output_id"))
+            )
+        ).scalar_one_or_none()
+        if row is None or not row.file_key:
+            raise HTTPException(status_code=404, detail=f"第 {i} 条：成片不存在或没有文件")
+        if row.kind in ("package", "copy"):
+            raise HTTPException(
+                status_code=400,
+                detail=f"第 {i} 条：这是交付包/副本（kind={row.kind}），不是视频，当不了钩子",
+            )
+        rows.append(row)
+
+    client = get_minio_client()
+    target_bucket = settings.MINIO_BUCKET_RAW
+    out: List[dict] = []
+    for i, row in enumerate(rows, start=1):
+        src_bucket = row.bucket or target_bucket
+        safe = "".join(
+            c for c in (row.file_name or f"{str(row.id)[:8]}.mp4") if c not in '/\\:*?"<>|'
+        ).strip() or f"{str(row.id)[:8]}.mp4"
+        hook_key = f"hook/{uuid.uuid4().hex[:16]}_{safe}"
+        try:
+            client.copy_object(target_bucket, hook_key, CopySource(src_bucket, row.file_key))
+        except S3Error as e:
+            logger.warning("as-hook 复制失败（第 %d 条 %s）：%s", i, row.id, e)
+            raise HTTPException(
+                status_code=502,
+                detail=f"第 {i} 条复制没成（{type(e).__name__}）——整批没有加钩子，稍后重试",
+            )
+        out.append({
+            "output_id": str(row.id),
+            "file_key": hook_key,
+            "file_name": safe,
+            "duration": row.duration,
+            "resolution": row.resolution,
+        })
+    return {"items": out, "message": f"已加 {len(out)} 条钩子（复制到 hook/，原成片不受影响）"}
+
+
 @router.get("/assets/outputs")
 async def list_outputs(
     asset_id: Optional[str] = None,
@@ -13137,20 +13215,41 @@ async def preview_output(
 # 拼接（11-04 简化口径：两段视频按人选的顺序拼一条，不选点不剪切）
 # ──────────────────────────────────────────────
 
+class ConcatSegmentIn(BaseModel):
+    """`segments` 路径的单段：哪张表（source）＋哪一行（id）。
+
+    source 取值与老路径的 second_source 同一张词表（`compose.INPUT_SOURCES`）：
+    asset＝素材库素材 / slice＝切片产物 / output＝成片墙上的豆包成片。
+    """
+
+    source: str = Field(..., description=f"来源：{' 或 '.join(compose.INPUT_SOURCES)}")
+    id: str = Field(..., description="该来源的行 id")
+
+
 class ConcatRequest(BaseModel):
     """`POST /assets/concat` 的入参。
 
-    A 段固定是素材库里的一条素材（产物要挂在它名下、`stage_compose` 要写它），
-    B 段由一线现场选：素材库里另一条 / 现网已切的切片产物 / 本地文件（前端先传成
-    素材再当 B 段，服务端不留任何"临时未入库文件"——留了就没人能对账）。
+    **两种形态二选一，别混传**：
+    - 老路径（2026-11-04 起）：`asset_id`（A 段＝素材库里的一条素材，产物挂它名下、
+      `stage_compose` 写它）＋ `second_source`/`second_id`（B 段：素材库里另一条 /
+      现网已切的切片产物），`order` 决定谁在前；
+    - `segments` 路径（2026-11-28 成片墙"转去拼接"）：2～3 段按**列表顺序**拼，
+      `order` 忽略。锚点素材＝第一段能解析出素材的那一段（output 段取它挂的素材）；
+      全是切片产物 → 400（产物没法挂素材名下）。`stage_compose` 只在**所有段都属于
+      同一条素材**时点亮——跨素材组装替谁宣称"这条素材能出成片了"都是假的。
     """
 
-    asset_id: str = Field(..., description="A 段：素材库里的这条素材（asset_items.id）")
-    second_source: str = Field(..., description=f"B 段来源：{' 或 '.join(compose.INPUT_SOURCES)}")
-    second_id: str = Field(..., description="B 段 ID（asset_items.id 或 slice_outputs.id）")
-    order: str = Field(compose.ORDER_ASSET_FIRST, description="顺序：asset_first＝本条在前 / second_first＝另一段在前")
+    asset_id: Optional[str] = Field(None, description="老路径 A 段：素材库里的这条素材（asset_items.id）")
+    second_source: Optional[str] = Field(None, description=f"老路径 B 段来源：{' 或 '.join(compose.INPUT_SOURCES)}")
+    second_id: Optional[str] = Field(None, description="老路径 B 段 ID（asset_items.id 或 slice_outputs.id）")
+    segments: Optional[List[ConcatSegmentIn]] = Field(
+        None,
+        description=f"新路径：2～{compose.MAX_SEGMENTS} 段按列表顺序拼（传了即忽略 order 与老三件）；"
+                    f"每段 {{source,id}}，source ∈ {compose.INPUT_SOURCES}",
+    )
+    order: str = Field(compose.ORDER_ASSET_FIRST, description="仅老路径生效：asset_first＝本条在前 / second_first＝另一段在前")
     production_id: Optional[str] = Field(None, description="可选：挂回某条生产单（拼接不强制要有生产单）")
-    title: Optional[str] = Field(None, max_length=120, description="可选：产物文件名前缀，默认用素材编号")
+    title: Optional[str] = Field(None, max_length=120, description="可选：产物文件名前缀；segments 路径默认「第一段的素材号_拼」")
 
 
 def _asset_concat_segment(asset: AssetItem) -> Dict[str, Any]:
@@ -13219,9 +13318,31 @@ async def _resolve_concat_input(
             "file_name": out.file_name or "slice.mp4",
             "label": f"切片·{out.file_name or out.id}",
         }
+    if source == compose.SOURCE_OUTPUT:
+        # 成片墙"转去拼接"（2026-11-28）：墙上的产物本身就是一段落好桶的视频，直接当一段用。
+        # 权限沿用素材库「全量可见」口径（与 output-preview 同一条，11-03 取消的行级过滤不在这里复活）。
+        # kind=package/copy 不是视频（一个是交付 zip、一个是扣图/换皮副本），拼进 ffmpeg 必炸，在这里挡。
+        out = (
+            await db.execute(
+                select(AssetOutput).where(AssetOutput.id == _as_uuid(value, "id"))
+            )
+        ).scalar_one_or_none()
+        if out is None or not out.file_key:
+            raise HTTPException(status_code=404, detail=f"{label}：成片不存在或没有文件")
+        if out.kind in ("package", "copy"):
+            raise HTTPException(
+                status_code=400,
+                detail=f"{label}：这条是交付包/副本（kind={out.kind}），不是视频，不能当拼接的一段",
+            )
+        return {
+            "bucket": out.bucket or settings.MINIO_BUCKET_RAW,
+            "file_key": out.file_key,
+            "file_name": out.file_name or f"成片_{str(out.id)[:8]}.mp4",
+            "label": f"成片·{out.file_name or str(out.id)[:8]}",
+        }
     raise HTTPException(
         status_code=400,
-        detail=f"second_source 只能是 {' 或 '.join(compose.INPUT_SOURCES)}",
+        detail=f"{label} 的来源只能是 {' 或 '.join(compose.INPUT_SOURCES)}",
     )
 
 
@@ -13361,20 +13482,94 @@ async def concat_two_videos(
     真要把批量拼接排上去属 P1 队列化（与投产串行展开同一个坑，见 `_call_autoclip` 注释）。
     """
     started = time.monotonic()
-    compose.resolve_input_order(data.order, "A", "B")  # 先验 order，非法值别等到下载完文件才报
-    if data.second_source not in compose.INPUT_SOURCES:
+    # ── 形态仲裁（2026-11-28）：segments（成片墙"转去拼接"）与老三件（11-04 手工口）二选一 ──
+    use_segments = data.segments is not None and len(data.segments) > 0
+    if use_segments:
+        if data.asset_id or data.second_source or data.second_id:
+            raise HTTPException(
+                status_code=400,
+                detail="segments 与 asset_id/second_source/second_id 互斥——两种形态二选一，别混传",
+            )
+        if not (compose.MIN_SEGMENTS <= len(data.segments) <= compose.MAX_SEGMENTS):
+            raise HTTPException(
+                status_code=400,
+                detail=f"一次拼接 {compose.MIN_SEGMENTS}～{compose.MAX_SEGMENTS} 段（收到 {len(data.segments)} 段）——先去掉几条",
+            )
+    elif not (data.asset_id and data.second_source and data.second_id):
         raise HTTPException(
             status_code=400,
-            detail=f"second_source 只能是 {' 或 '.join(compose.INPUT_SOURCES)}",
+            detail=f"参数缺失：要么给 segments（{compose.MIN_SEGMENTS}～{compose.MAX_SEGMENTS} 段列表），"
+                   "要么给老三件 asset_id + second_source + second_id",
         )
-    asset = await _get_asset_or_404(db, data.asset_id)
-    compose.check_inputs_differ(str(asset.id), data.second_source, data.second_id)
 
-    seg_a = await _resolve_concat_input(db, compose.SOURCE_ASSET, str(asset.id), current_user, "A 段")
-    seg_b = await _resolve_concat_input(db, data.second_source, data.second_id, current_user, "B 段")
-    first, second = (
-        (seg_b, seg_a) if data.order == compose.ORDER_SECOND_FIRST else (seg_a, seg_b)
-    )
+    if use_segments:
+        # 逐段按**列表顺序**解析（顺序即拼接顺序，order 忽略）。锚点＝第一段能解析出
+        # 素材的那一段：output 段取它挂的素材（asset_outputs.asset_id NOT NULL，恒可解析），
+        # asset 段取自身，slice 段没有素材归属。全是切片产物 → 400：产物必须挂一条素材，
+        # 全切片的组装没有锚点可挂。
+        cells: List[Dict[str, Any]] = []
+        seg_asset_ids: List[str] = []
+        has_slice_seg = False
+        for i, seg_in in enumerate(data.segments, start=1):
+            seg = await _resolve_concat_input(db, seg_in.source, seg_in.id, current_user, f"第 {i} 段")
+            cells.append(seg)
+            if seg_in.source == compose.SOURCE_SLICE:
+                has_slice_seg = True
+            elif seg_in.source == compose.SOURCE_ASSET:
+                seg_asset_ids.append(str(seg_in.id))
+            else:
+                out_row = (
+                    await db.execute(
+                        select(AssetOutput).where(AssetOutput.id == _as_uuid(seg_in.id, "id"))
+                    )
+                ).scalar_one_or_none()
+                if out_row is not None and out_row.asset_id is not None:
+                    seg_asset_ids.append(str(out_row.asset_id))
+        anchor: Optional[AssetItem] = None
+        for seg_in in data.segments:
+            if seg_in.source == compose.SOURCE_ASSET:
+                anchor = await _get_asset_or_404(db, seg_in.id)
+                break
+            if seg_in.source == compose.SOURCE_OUTPUT:
+                out_row = (
+                    await db.execute(
+                        select(AssetOutput).where(AssetOutput.id == _as_uuid(seg_in.id, "id"))
+                    )
+                ).scalar_one_or_none()
+                if out_row is not None and out_row.asset_id is not None:
+                    anchor = await db.get(AssetItem, out_row.asset_id)
+                if anchor is not None:
+                    break
+        if anchor is None:
+            raise HTTPException(
+                status_code=400,
+                detail="至少一段要来自素材库或成片墙（锚点素材＝第一段能解析出素材的那一段）——"
+                       "目前全是切片产物，产物没法挂到素材名下",
+            )
+        if anchor.media_kind == MEDIA_IMAGE:
+            raise HTTPException(
+                status_code=400,
+                detail=f"锚点素材 {anchor.code} 是图片，拼接产物不能挂在图片名下",
+            )
+        asset = anchor
+        same_material = (not has_slice_seg) and len(set(seg_asset_ids)) == 1
+    else:
+        compose.resolve_input_order(data.order, "A", "B")  # 先验 order，非法值别等到下载完文件才报
+        if data.second_source not in compose.INPUT_SOURCES:
+            raise HTTPException(
+                status_code=400,
+                detail=f"second_source 只能是 {' 或 '.join(compose.INPUT_SOURCES)}",
+            )
+        asset = await _get_asset_or_404(db, data.asset_id)
+        compose.check_inputs_differ(str(asset.id), data.second_source, data.second_id)
+
+        seg_a = await _resolve_concat_input(db, compose.SOURCE_ASSET, str(asset.id), current_user, "A 段")
+        seg_b = await _resolve_concat_input(db, data.second_source, data.second_id, current_user, "B 段")
+        first, second = (
+            (seg_b, seg_a) if data.order == compose.ORDER_SECOND_FIRST else (seg_a, seg_b)
+        )
+        cells = [first, second]
+        same_material = True  # 老路径 A 段本身就是素材，点亮规则照旧（见下）
 
     production = None
     if data.production_id:
@@ -13384,10 +13579,11 @@ async def concat_two_videos(
 
     work_dir = tempfile.mkdtemp(prefix="asset_concat_")
     try:
-        safe = "".join(c for c in (data.title or asset.code) if c not in '/\\:*?"<>|').strip()[:80] or asset.code
+        default_name = asset.code if not use_segments else f"{asset.code}_拼"
+        safe = "".join(c for c in (data.title or default_name) if c not in '/\\:*?"<>|').strip()[:80] or default_name
         # 取回两段 → 探规格 → ffmpeg 直拼 → 落桶，全在 `_concat_render`（与批 Q 自动拼同一份配方）
         rendered = await _concat_render(
-            first, second, work_dir=work_dir, safe_name=safe, key_prefix_code=asset.code
+            *cells, work_dir=work_dir, safe_name=safe, key_prefix_code=asset.code
         )
         out_row = AssetOutput(
             production_id=production.id if production is not None else None,
@@ -13400,17 +13596,22 @@ async def concat_two_videos(
         # 拼成功就置 success，派生态自然从 composing 走到 ready（derive_status 第一命中）。
         before_stage = asset.stage_compose
         before_status = asset.status
-        asset.stage_compose = STAGE_SUCCESS
-        asset.status = svc.derive_status(
-            {
-                "import": asset.stage_import,
-                "prompt": asset.stage_prompt,
-                "summary": asset.stage_summary,
-                "produce": asset.stage_produce,
-                "compose": STAGE_SUCCESS,
-            },
-            bool(asset.has_approved_copy),
-        )
+        # stage_compose 的点亮规则：老路径照旧（A 段素材拼出可投放成片，该点亮）；
+        # segments 路径只在**所有段都属于同一条素材**时点亮——五阶段是「这条素材自己的
+        # 链路」，跨素材组装（或混了没有素材归属的切片段）替谁宣称完成都是假的。
+        lights_compose = same_material if use_segments else True
+        if lights_compose:
+            asset.stage_compose = STAGE_SUCCESS
+            asset.status = svc.derive_status(
+                {
+                    "import": asset.stage_import,
+                    "prompt": asset.stage_prompt,
+                    "summary": asset.stage_summary,
+                    "produce": asset.stage_produce,
+                    "compose": STAGE_SUCCESS,
+                },
+                bool(asset.has_approved_copy),
+            )
         await _write_audit(
             db,
             action="asset.concat",
@@ -13422,16 +13623,30 @@ async def concat_two_videos(
                 "stage_compose": before_stage,
                 "status": before_status,
             },
-            after={
-                "first": first["label"],
-                "second": second["label"],
-                "order": data.order,
-                "target_resolution": out_row.resolution,
-                "duration": out_row.duration,
-                "file_key": out_row.file_key,
-                "cost": 0,
-                "elapsed_seconds": round(time.monotonic() - started, 2),
-            },
+            after=(
+                {
+                    "via": "wall",
+                    "segments": [c["label"] for c in cells],
+                    "anchor_asset": str(asset.id),
+                    "stage_compose_written": lights_compose,
+                    "target_resolution": out_row.resolution,
+                    "duration": out_row.duration,
+                    "file_key": out_row.file_key,
+                    "cost": 0,
+                    "elapsed_seconds": round(time.monotonic() - started, 2),
+                }
+                if use_segments
+                else {
+                    "first": first["label"],
+                    "second": second["label"],
+                    "order": data.order,
+                    "target_resolution": out_row.resolution,
+                    "duration": out_row.duration,
+                    "file_key": out_row.file_key,
+                    "cost": 0,
+                    "elapsed_seconds": round(time.monotonic() - started, 2),
+                }
+            ),
         )
         await db.commit()
         await db.refresh(out_row)
@@ -13453,8 +13668,10 @@ async def concat_two_videos(
             "file_size": out_row.file_size,
             "resolution": out_row.resolution,
             "asset_status": asset.status,
-            "order": data.order,
-            "segments": [first["label"], second["label"]],
+            "order": None if use_segments else data.order,
+            "segments": [c["label"] for c in cells],
+            "via": "wall" if use_segments else "legacy",
+            "stage_compose_written": lights_compose,
             "frames": frames,
             "elapsed_seconds": round(time.monotonic() - started, 2),
             "message": "拼好了，产物每条一行不覆盖，可反复拼不同顺序",

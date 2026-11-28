@@ -56,7 +56,8 @@ KIND_COMPOSED = "composed"
 # 支持作为拼接输入的取值（来源＝哪张表，不是"本地/NAS"这种物理位置）
 SOURCE_ASSET = "asset"     # asset_items（素材库已入库片段，含"本地上传后落库"的那条路径）
 SOURCE_SLICE = "slice"     # slice_outputs（现网切片产物，sliced 桶）
-INPUT_SOURCES = (SOURCE_ASSET, SOURCE_SLICE)
+SOURCE_OUTPUT = "output"   # asset_outputs（成片墙上的豆包成片等产物；2026-11-28 墙口"转去拼接"）
+INPUT_SOURCES = (SOURCE_ASSET, SOURCE_SLICE, SOURCE_OUTPUT)
 
 # 顺序取值：拼在前 / 拼在后（用户明确要求可选）
 ORDER_ASSET_FIRST = "asset_first"    # 素材库片段在前，第二段在后
