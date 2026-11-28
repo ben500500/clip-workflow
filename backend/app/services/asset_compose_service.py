@@ -57,8 +57,7 @@ KIND_COMPOSED = "composed"
 SOURCE_ASSET = "asset"     # asset_items（素材库已入库片段，含"本地上传后落库"的那条路径）
 SOURCE_SLICE = "slice"     # slice_outputs（现网切片产物，sliced 桶）
 SOURCE_OUTPUT = "output"   # asset_outputs（成片墙上的豆包成片等产物；2026-11-28 墙口"转去拼接"）
-SOURCE_CANDIDATE = "candidate"  # clip_candidates（短剧切片的选点候选：源片上的 [start,end] 区间；2026-11-29）
-INPUT_SOURCES = (SOURCE_ASSET, SOURCE_SLICE, SOURCE_OUTPUT, SOURCE_CANDIDATE)
+INPUT_SOURCES = (SOURCE_ASSET, SOURCE_SLICE, SOURCE_OUTPUT)
 
 # 顺序取值：拼在前 / 拼在后（用户明确要求可选）
 ORDER_ASSET_FIRST = "asset_first"    # 素材库片段在前，第二段在后
@@ -89,47 +88,6 @@ MAX_SEGMENT_SECONDS = 600.0
 # 下载缓存件／已入库产物，被搬走就是数据事故）。别下调到 1。
 MAX_SEGMENTS = 3
 MIN_SEGMENTS = 2
-
-
-def cut_segment_file(src_path: str, start: float, end: float, out_path: str) -> None:
-    """把选点候选（源片上的 [start,end] 区间）切成独立文件，供 concat_segments 当一段用。
-
-    为什么放适配层而不是引擎：切割是**单段预处理**，不是拼接配方——引擎的
-    `concat_segments` 拿到的仍是切好的完整文件，配方唯一性守卫（§9.3）不变。
-    先 `-c copy`（快、无损）；候选区间多半对不齐关键帧，copy 出来时长会飘，
-    所以切完必探时长，偏差超过 0.6s 就回退重编码（慢一点但时长准）。
-    三个被守卫禁用的配方串一个都不写（守卫扫裸文本，注释里复述也算数）——照旧绿。
-
-    2026-11-29 用户口径：「切片里面选点的历史和切片的历史都要能选择」——选点候选
-    是时间戳不是文件，这是把时间戳变成可拼段的唯一一步。
-    """
-    import subprocess
-
-    if end <= start:
-        _fail(400, f"选点区间不合法（{start:.2f}～{end:.2f}）")
-    duration = end - start
-    cmd = [
-        "ffmpeg", "-y", "-loglevel", "error",
-        "-ss", f"{start:.3f}", "-i", src_path, "-to", f"{end:.3f}",
-        "-c", "copy", out_path,
-    ]
-    proc = subprocess.run(cmd, capture_output=True, text=True)
-    ok = proc.returncode == 0 and os.path.isfile(out_path) and os.path.getsize(out_path) > 0
-    drifted = False
-    if ok:
-        info = probe_media(out_path)
-        got = float(info.get("duration") or 0) if info else 0.0
-        drifted = abs(got - duration) > 0.6
-    if not ok or drifted:
-        # 关键帧没对齐：回退重编码（时长准优先于速度；拼接本来也会按目标规格重编码）
-        cmd2 = [
-            "ffmpeg", "-y", "-loglevel", "error",
-            "-ss", f"{start:.3f}", "-i", src_path, "-to", f"{end:.3f}",
-            "-c:v", "libx264", "-preset", "veryfast", "-c:a", "aac", out_path,
-        ]
-        proc2 = subprocess.run(cmd2, capture_output=True, text=True)
-        if proc2.returncode != 0 or not os.path.isfile(out_path) or os.path.getsize(out_path) == 0:
-            _fail(502, f"选点片段切割失败：{proc2.stderr[-200:] if proc2.stderr else 'ffmpeg 无输出'}")
 
 
 def _fail(status: int, detail: str) -> None:
