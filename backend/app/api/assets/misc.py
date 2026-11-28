@@ -144,7 +144,7 @@ from app.models.asset import (
     gen_batch_code,
 )
 from app.models.audit import AuditLog
-from app.models.material import Episode, Project, SliceOutput, SliceTask, SystemConfig
+from app.models.material import ClipCandidate, Episode, Project, SliceOutput, SliceTask, SystemConfig
 from app.models.models import User
 from app.models.user import UserPreference, UserRole
 from app.services import asset_compose_service as compose
@@ -11928,6 +11928,132 @@ async def outputs_as_hook(
     return {"items": out, "message": f"已加 {len(out)} 条钩子（复制到 hook/，原成片不受影响）"}
 
 
+@router.get("/assets/slice-history-picker")
+async def slice_history_picker(
+    limit_projects: int = Query(40, ge=1, le=100),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """「转去拼接 · 再加一段」的分组数据源（2026-11-29 用户口径：选择必须按项目分组，
+    切片的**选点历史**与**切片历史**都要能选）。
+
+    一次带回：项目 → 剧集 → ｛切片历史（slice_outputs）、选点历史（clip_candidates）｝。
+    放在素材后端是因为它挂在 `/api/assets/*` 路由下——主前端/asset 前端经共享 nginx
+    都直达这里，前端不再各自打主系统的 /api/dedupe（3100 直连绕行时那口不可达）。
+    数据隔离沿用切片线同一条链（episode→project 逐项目校验，无权按不存在处理＝整组隐藏）。
+    容量口径：按项目的**最近活动**取前 `limit_projects` 个项目；每剧集切片/候选各取最近
+    30/30 条——选择器是挑一段用的，不是全量导出。
+    """
+    # 最近有切片产物的剧集
+    slice_ep_ids = (
+        await db.execute(
+            select(SliceOutput.task_id, SliceTask.episode_id)
+            .join(SliceTask, SliceTask.id == SliceOutput.task_id)
+            .order_by(SliceOutput.created_at.desc())
+            .limit(400)
+        )
+    ).all()
+    cand_ep_ids = (
+        await db.execute(
+            select(ClipCandidate.id, ClipCandidate.episode_id)
+            .order_by(ClipCandidate.created_at.desc())
+            .limit(400)
+        )
+    ).all()
+    ep_ids = {str(eid) for _, eid in slice_ep_ids} | {str(eid) for _, eid in cand_ep_ids}
+    if not ep_ids:
+        return {"groups": [], "message": "还没有切片历史与选点历史"}
+
+    # 剧集 → 项目
+    ep_map = {
+        str(r.id): r
+        for r in (
+            await db.execute(select(Episode).where(Episode.id.in_([uuid.UUID(x) for x in ep_ids])))
+        ).scalars().all()
+    }
+    proj_ids = {str(e.project_id) for e in ep_map.values() if e.project_id is not None}
+    proj_map = {
+        str(r.id): r
+        for r in (
+            await db.execute(select(Project).where(Project.id.in_([uuid.UUID(x) for x in proj_ids])))
+        ).scalars().all()
+    }
+
+    # 逐项目隔离校验（复用切片线同一条链；无权＝整组隐藏）
+    visible: Dict[str, bool] = {}
+    for pid in proj_ids:
+        first_ep = next((e for e in ep_map.values() if str(e.project_id) == pid), None)
+        if first_ep is None:
+            visible[pid] = False
+            continue
+        try:
+            await check_project_access_by_episode(db, first_ep, current_user)
+            visible[pid] = True
+        except HTTPException:
+            visible[pid] = False
+
+    # 组装：项目 → 剧集 → ｛slices, candidates｝
+    groups: Dict[str, dict] = {}
+    for eid, ep in ep_map.items():
+        pid = str(ep.project_id) if ep.project_id is not None else "none"
+        if not visible.get(pid, False):
+            continue
+        proj = proj_map.get(pid)
+        gkey = pid or "none"
+        g = groups.setdefault(
+            gkey,
+            {"project_id": pid, "project_name": (proj.name if proj else None) or "未挂项目", "episodes": []},
+        )
+        ep_entry = {"episode_id": str(ep.id), "episode_title": ep.title or str(ep.id)[:8], "slices": [], "candidates": []}
+        if any(str(se) == eid for _, se in slice_ep_ids):
+            so = (
+                await db.execute(
+                    select(SliceOutput)
+                    .join(SliceTask, SliceTask.id == SliceOutput.task_id)
+                    .where(SliceTask.episode_id == ep.id, SliceOutput.file_key.is_not(None))
+                    .order_by(SliceOutput.created_at.desc())
+                    .limit(30)
+                )
+            ).scalars().all()
+            ep_entry["slices"] = [
+                {"id": str(x.id), "label": f"{ep.title or str(ep.id)[:8]}｜{x.file_name or str(x.id)[:8]}",
+                 "duration": x.duration, "resolution": x.resolution, "created_at": utc_iso(x.created_at)}
+                for x in so
+            ]
+        if any(str(ce) == eid for _, ce in cand_ep_ids):
+            cc = (
+                await db.execute(
+                    select(ClipCandidate)
+                    .where(ClipCandidate.episode_id == ep.id)
+                    .order_by(ClipCandidate.created_at.desc())
+                    .limit(30)
+                )
+            ).scalars().all()
+            ep_entry["candidates"] = [
+                {
+                    "id": str(x.id),
+                    "label": f"{ep.title or str(ep.id)[:8]}｜{(x.title or ('候选' + str(x.clip_index or '')))[:36]}",
+                    "duration": (x.adjusted_end - x.adjusted_start) if (x.adjusted_end is not None and x.adjusted_start is not None)
+                                else ((x.end_time - x.start_time) if (x.end_time is not None and x.start_time is not None) else None),
+                    "score": x.score,
+                    "clip_type": x.clip_type,
+                    "created_at": utc_iso(x.created_at),
+                }
+                for x in cc
+            ]
+        if ep_entry["slices"] or ep_entry["candidates"]:
+            g["episodes"].append(ep_entry)
+
+    out = [g for g in groups.values() if g["episodes"]]
+    # 最近活动排序：项目按其剧集最新活动倒序（近似＝按组内最新 created_at）
+    def _latest(g):
+        stamps = [e["slices"][0]["created_at"] for e in g["episodes"] if e["slices"]]
+        stamps += [e["candidates"][0]["created_at"] for e in g["episodes"] if e["candidates"]]
+        return max(stamps) if stamps else ""
+    out.sort(key=_latest, reverse=True)
+    return {"groups": out[:limit_projects], "message": f"带回 {len(out[:limit_projects])} 个项目"}
+
+
 @router.get("/assets/outputs")
 async def list_outputs(
     asset_id: Optional[str] = None,
@@ -13340,6 +13466,40 @@ async def _resolve_concat_input(
             "file_name": out.file_name or f"成片_{str(out.id)[:8]}.mp4",
             "label": f"成片·{out.file_name or str(out.id)[:8]}",
         }
+    if source == compose.SOURCE_CANDIDATE:
+        # 选点候选（2026-11-29 用户口径「切片里面选点的历史…都要能选择」）：候选是
+        # 源片上的 [start,end] 时间戳，不是文件——返回源片定位＋区间，真正的切割
+        # 在 `_concat_render` 下载后做（compose.cut_segment_file，-ss/-to 单段预处理，
+        # 拼接配方唯一性守卫不受影响）。
+        cand = (
+            await db.execute(
+                select(ClipCandidate).where(ClipCandidate.id == _as_uuid(value, "id"))
+            )
+        ).scalar_one_or_none()
+        if cand is None:
+            raise HTTPException(status_code=404, detail=f"{label}：选点候选不存在")
+        episode = (
+            await db.execute(select(Episode).where(Episode.id == cand.episode_id))
+        ).scalar_one_or_none()
+        if episode is None:
+            raise HTTPException(status_code=404, detail=f"{label}：候选所属剧集不存在")
+        await check_project_access_by_episode(db, episode, current_user)
+        if not episode.source_file_key:
+            raise HTTPException(
+                status_code=400,
+                detail=f"{label}：这条候选的源片不在库里（episode {episode.title or episode.id}），拼不了",
+            )
+        start = cand.adjusted_start if cand.adjusted_start is not None else cand.start_time
+        end = cand.adjusted_end if cand.adjusted_end is not None else cand.end_time
+        if start is None or end is None or end <= start:
+            raise HTTPException(status_code=400, detail=f"{label}：候选区间不合法（{start}～{end}）")
+        return {
+            "bucket": settings.MINIO_BUCKET_RAW,
+            "file_key": episode.source_file_key,
+            "file_name": ((cand.title or ("候选" + str(cand.clip_index or "")))[:80]) + ".mp4",
+            "label": f"选点·{(cand.title or ('候选' + str(cand.clip_index or '')))[:40]}",
+            "candidate": {"start": float(start), "end": float(end)},
+        }
     raise HTTPException(
         status_code=400,
         detail=f"{label} 的来源只能是 {' 或 '.join(compose.INPUT_SOURCES)}",
@@ -13393,6 +13553,12 @@ async def _concat_render(
     for idx, seg in enumerate(segments):
         local = os.path.join(work_dir, f"in_{idx}.mp4")
         ok = await download_to_file(seg["bucket"], seg["file_key"], local)
+        # 选点候选段：下载的是整部源片，先按 [start,end] 切出这一段（-ss/-to 单段
+        # 预处理，见 compose.cut_segment_file——拼接配方仍只有引擎那一份）
+        if seg.get("candidate"):
+            compose.cut_segment_file(
+                local, float(seg["candidate"]["start"]), float(seg["candidate"]["end"]), local
+            )
         if not ok:
             raise HTTPException(
                 status_code=502,
@@ -13510,11 +13676,13 @@ async def concat_two_videos(
         cells: List[Dict[str, Any]] = []
         seg_asset_ids: List[str] = []
         has_slice_seg = False
+        has_foreign_seg = False   # 切片产物或选点候选（不属于素材库任何一条素材的链路）
         for i, seg_in in enumerate(data.segments, start=1):
             seg = await _resolve_concat_input(db, seg_in.source, seg_in.id, current_user, f"第 {i} 段")
             cells.append(seg)
-            if seg_in.source == compose.SOURCE_SLICE:
+            if seg_in.source in (compose.SOURCE_SLICE, compose.SOURCE_CANDIDATE):
                 has_slice_seg = True
+                has_foreign_seg = True
             elif seg_in.source == compose.SOURCE_ASSET:
                 seg_asset_ids.append(str(seg_in.id))
             else:
@@ -13540,19 +13708,70 @@ async def concat_two_videos(
                     anchor = await db.get(AssetItem, out_row.asset_id)
                 if anchor is not None:
                     break
+        anchor_created = False
+        anchor_source = "resolved"
         if anchor is None:
-            raise HTTPException(
-                status_code=400,
-                detail="至少一段要来自素材库或成片墙（锚点素材＝第一段能解析出素材的那一段）——"
-                       "目前全是切片产物，产物没法挂到素材名下",
+            # 纯切片/选点拼接（2026-11-29 用户口径「选点历史和切片历史都要能选」）：
+            # 产物仍必须挂一条素材（asset_outputs.asset_id NOT NULL）——按**第一段**的
+            # 文件自动建一条「拼接补段」素材当锚点（照本地文件上传建独立批次的既有口径，
+            # 按 file_key 幂等；同文件反复拼不堆行）。跨素材 ⇒ 照旧不点亮任何素材的
+            # stage_compose（has_foreign_seg 已经是真）。
+            first_foreign = next(
+                (i for i, sg in enumerate(data.segments)
+                 if sg.source in (compose.SOURCE_SLICE, compose.SOURCE_CANDIDATE)),
+                None,
             )
+            if first_foreign is None:
+                raise HTTPException(
+                    status_code=400,
+                    detail="至少一段要来自素材库、成片墙、切片历史或选点历史",
+                )
+            fs = cells[first_foreign]
+            anchor_row = (
+                await db.execute(
+                    select(AssetItem).where(
+                        AssetItem.file_key == fs["file_key"],
+                        AssetItem.media_kind == MEDIA_VIDEO,
+                    )
+                    .order_by(AssetItem.created_at.asc())
+                    .limit(1)
+                )
+            ).scalars().first()
+            if anchor_row is None:
+                batch = AssetBatch(
+                    name="拼接补段",
+                    source_kind=SOURCE_FILE,
+                    item_count=1,
+                    created_by=current_user.id,
+                )
+                db.add(batch)
+                await db.flush()
+                anchor_row = AssetItem(
+                    batch_id=batch.id,
+                    source_kind=SOURCE_FILE,
+                    media_kind=MEDIA_VIDEO,
+                    title=f"拼接锚点·{fs['file_name']}",
+                    bucket=fs.get("bucket"),
+                    file_key=fs["file_key"],
+                    file_name=fs.get("file_name") or fs["file_key"].rsplit("/", 1)[-1],
+                    stage_import=STAGE_SKIPPED,
+                    stage_prompt=STAGE_SKIPPED,
+                    created_by=current_user.id,
+                )
+                db.add(anchor_row)
+                await db.flush()
+                anchor_created = True
+            else:
+                anchor_created = False
+            anchor = anchor_row
+            anchor_source = "auto_batch"
         if anchor.media_kind == MEDIA_IMAGE:
             raise HTTPException(
                 status_code=400,
                 detail=f"锚点素材 {anchor.code} 是图片，拼接产物不能挂在图片名下",
             )
         asset = anchor
-        same_material = (not has_slice_seg) and len(set(seg_asset_ids)) == 1
+        same_material = (not has_foreign_seg) and len(set(seg_asset_ids)) == 1
     else:
         compose.resolve_input_order(data.order, "A", "B")  # 先验 order，非法值别等到下载完文件才报
         if data.second_source not in compose.INPUT_SOURCES:
@@ -13628,6 +13847,8 @@ async def concat_two_videos(
                     "via": "wall",
                     "segments": [c["label"] for c in cells],
                     "anchor_asset": str(asset.id),
+                    "anchor_created": anchor_created,
+                    "anchor_source": anchor_source,
                     "stage_compose_written": lights_compose,
                     "target_resolution": out_row.resolution,
                     "duration": out_row.duration,

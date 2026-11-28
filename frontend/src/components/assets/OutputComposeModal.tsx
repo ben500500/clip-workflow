@@ -27,8 +27,8 @@ interface Seg {
   resolution: string | null | undefined;
 }
 
-const SOURCE_LABEL: Record<SegSource, string> = { output: '成片', asset: '素材', slice: '切片' };
-const SOURCE_COLOR: Record<SegSource, string> = { output: 'geekblue', asset: 'purple', slice: 'cyan' };
+const SOURCE_LABEL: Record<SegSource, string> = { output: '成片', asset: '素材', slice: '切片', candidate: '选点' };
+const SOURCE_COLOR: Record<SegSource, string> = { output: 'geekblue', asset: 'purple', slice: 'cyan', candidate: 'gold' };
 
 /**
  * 成片墙「转去拼接」弹窗（2026-11-28；11-29 用户口径加分组：「选择切片的时候，你要分组展示，
@@ -71,7 +71,7 @@ const OutputComposeModal: React.FC<{
         resolution: o.resolution,
       })),
     );
-    setTab('asset');
+    setTab('slice');
     setKw('');
     setGroups([]);
     setPickedId(null);
@@ -87,75 +87,26 @@ const OutputComposeModal: React.FC<{
     setPickedId(null);
     try {
       let out: PickerGroup[] = [];
-      if (source === 'asset') {
-        // 素材按批次分组：批次是素材库的组织单位，「按项目」在这里的对应物
-        const [assets, batches] = await Promise.all([
-          assetApi.listAssets({ page_size: 200 }),
-          assetApi.listBatches({ limit: 200 }),
-        ]);
-        const batchLabel: Record<string, string> = {};
-        (batches.items || []).forEach((b) => { batchLabel[b.id] = `${b.code} · ${b.name || '未命名'}`; });
-        const byBatch = new Map<string, PickerRow[]>();
-        (assets.items || []).forEach((a: AssetItem) => {
-          const key = a.batch_id || 'none';
-          if (!byBatch.has(key)) byBatch.set(key, []);
-          byBatch.get(key)!.push({
-            id: a.id,
-            label: `${a.code}·${a.title || a.file_name || '未命名'}`,
-            duration: a.duration ?? null,
-            resolution: a.resolution ?? null,
-            disabled: !a.file_key,
-          });
+      // 11-29 用户口径二轮：素材库/成片页签撤下，「再加一段」只要切片相关的两类历史——
+      // 切片历史 + 选点历史，按项目分组（数据源＝素材后端新口 slice-history-picker，
+      // 经共享 nginx 主前端也能直达；数据隔离沿用切片线，无权项目整组隐藏）。
+      const data = await assetApi.sliceHistoryPicker(40);
+      out = (data.groups || []).map((g) => {
+        const rows: PickerRow[] = [];
+        (g.episodes || []).forEach((ep) => {
+          if (source === 'slice') {
+            (ep.slices || []).forEach((x) => rows.push({
+              id: x.id, label: x.label, duration: x.duration, resolution: x.resolution,
+            }));
+          } else {
+            (ep.candidates || []).forEach((x) => rows.push({
+              id: x.id, label: `${x.label}${x.score != null ? `（分 ${x.score}）` : ''}`,
+              duration: x.duration, resolution: null,
+            }));
+          }
         });
-        out = Array.from(byBatch.entries())
-          .map(([key, rows]) => ({
-            key,
-            label: key === 'none' ? '未挂批次' : batchLabel[key] || key.slice(0, 8),
-            rows,
-          }))
-          .sort((a, b) => (a.label > b.label ? 1 : -1));
-      } else if (source === 'slice') {
-        // 切片数据原生就是项目分组：project_name → episodes → outputs。组＝项目，组内行带剧集名
-        const data = await variantsApi.listSliceOutputs({ page_size: 200 });
-        out = (data.groups || [])
-          .map((g) => {
-            const rows: PickerRow[] = [];
-            (g.episodes || []).forEach((ep) => {
-              (ep.outputs || [])
-                .filter((o: SliceOutputListItem) => !!o.file_key)
-                .forEach((o: SliceOutputListItem) => {
-                  rows.push({
-                    id: o.id,
-                    label: `${ep.episode_title}｜${o.file_name || o.id.slice(0, 8)}`,
-                    duration: o.duration,
-                    resolution: o.resolution,
-                  });
-                });
-            });
-            return { key: g.project_id || g.project_name, label: g.project_name || '未挂项目', rows };
-          })
-          .filter((g) => g.rows.length);
-      } else {
-        // 成片按归属素材分组（成片墙的两级视图同一口径）
-        const data = await assetApi.listOutputs({ limit: 300 });
-        const inSeg = new Set(segs.filter((x) => x.source === 'output').map((x) => x.id));
-        const byAsset = new Map<string, PickerRow[]>();
-        (data.items || [])
-          .filter((o: AssetOutputRow) => o.kind !== 'package' && o.kind !== 'copy' && !inSeg.has(o.id))
-          .forEach((o) => {
-            const key = o.asset_code || 'none';
-            if (!byAsset.has(key)) byAsset.set(key, []);
-            byAsset.get(key)!.push({
-              id: o.id,
-              label: o.file_name || o.id.slice(0, 8),
-              duration: o.duration,
-              resolution: o.resolution,
-            });
-          });
-        out = Array.from(byAsset.entries())
-          .map(([key, rows]) => ({ key, label: key === 'none' ? '未挂素材' : key, rows }))
-          .sort((a, b) => (a.label > b.label ? 1 : -1));
-      }
+        return { key: g.project_id || g.project_name, label: g.project_name, rows };
+      }).filter((g) => g.rows.length);
       // 搜索：组内条目过滤，空组整组隐藏（kw 在已加载范围过滤）
       const k = keyword.trim().toLowerCase();
       setGroups(
@@ -348,9 +299,8 @@ const OutputComposeModal: React.FC<{
               value={tab}
               onChange={(v) => setTab(v as SegSource)}
               options={[
-                { label: '素材库素材', value: 'asset' },
-                { label: '切片产物', value: 'slice' },
-                { label: '成片', value: 'output' },
+                { label: '切片历史', value: 'slice' },
+                { label: '选点历史', value: 'candidate' },
               ]}
               disabled={full}
             />
@@ -379,9 +329,9 @@ const OutputComposeModal: React.FC<{
                 >
                   加为一段
                 </Button>
-                <Tooltip title={tab === 'asset' ? '素材按批次分组' : tab === 'slice' ? '切片按项目分组，行里带剧集' : '成片按归属素材分组'}>
+                <Tooltip title={tab === 'slice' ? '切片历史按项目分组，行里带剧集' : '选点候选按项目分组；拼接时按区间把源片切出来'}>
                   <Text type="secondary" style={{ fontSize: 12 }}>
-                    {tab === 'asset' ? '按批次分组' : tab === 'slice' ? '按项目分组' : '按素材分组'}
+                    {tab === 'slice' ? '按项目分组' : '按项目分组（选点区间）'}
                   </Text>
                 </Tooltip>
               </Space>
@@ -392,7 +342,7 @@ const OutputComposeModal: React.FC<{
                 selectedIds={pickedId ? [pickedId] : []}
                 onSelectionChange={(ids) => setPickedId(ids[0] || null)}
                 height={220}
-                emptyText={tab === 'slice' ? '没有切片产物（去重工作台切过的才会出现在这里）' : '没有可选内容'}
+                emptyText={tab === 'slice' ? '还没有切片历史（短剧切片切过的才有）' : '还没有选点历史（短剧切片里跑过选点的才有）'}
               />
             </Space>
           )}

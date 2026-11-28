@@ -2519,7 +2519,7 @@ export type AssetConcatSecondSource = 'asset' | 'slice';
  * source 与老路径的 second_source 同一张词表；传了 segments 就按**列表顺序**拼，order 忽略。
  */
 export interface AssetConcatSegment {
-  source: AssetConcatSecondSource | 'output';
+  source: AssetConcatSecondSource | 'output' | 'candidate';
   /** 该来源的行 id（asset_items.id / slice_outputs.id / asset_outputs.id） */
   id: string;
 }
@@ -2567,6 +2567,21 @@ export interface AssetConcatResult {
   /** 本次有没有把某条素材的 stage_compose 点亮（跨素材组装＝false） */
   stage_compose_written: boolean;
   elapsed_seconds: number;
+  message: string;
+}
+
+/** GET /assets/slice-history-picker 的响应（项目 → 剧集 → 两类历史） */
+export interface AssetSliceHistoryPickerResult {
+  groups: {
+    project_id: string | null;
+    project_name: string;
+    episodes: {
+      episode_id: string;
+      episode_title: string;
+      slices: { id: string; label: string; duration: number | null; resolution: string | null; created_at: string }[];
+      candidates: { id: string; label: string; duration: number | null; score: number | null; clip_type: string | null; created_at: string }[];
+    }[];
+  }[];
   message: string;
 }
 
@@ -3372,6 +3387,13 @@ export const assetApi = {
    * 返回的 file_key 可直接塞进切片详情的 hookVideoKeys——之后它就是一条普通钩子。
    * 服务端校验：1～10 条、存在、有 file_key、kind ∉ (package, copy)；失败整批 502 并点名第几条。
    */
+  /**
+   * 「转去拼接 · 再加一段」的分组数据源：项目 → 剧集 → ｛切片历史, 选点历史｝。
+   * 数据隔离沿用切片线（无权项目整组隐藏）；切片/候选各取每剧集最近 30 条。
+   */
+  sliceHistoryPicker: (limitProjects?: number) =>
+    client.get('/assets/slice-history-picker', { params: { limit_projects: limitProjects } }) as Promise<AssetSliceHistoryPickerResult>,
+
   outputsAsHook: (outputIds: string[]) =>
     client.post('/assets/outputs/as-hook', { output_ids: outputIds }) as Promise<AssetOutputAsHookResult>,
 

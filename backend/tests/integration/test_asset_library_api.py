@@ -15968,11 +15968,26 @@ def test_concat_segments_wall_path_composes_and_never_pollutes_auto_concat():
         row2 = (await _rows(AssetOutput, AssetOutput.kind == "composed"))[-1]
         assert row2.file_name and "_拼" in row2.file_name, f"默认名＝素材号_拼：{row2.file_name}"
 
-        # 3) 全是切片产物 → 400（没有锚点素材可挂）
-        r3 = await client.post("/api/assets/concat", json={
-            "segments": [{"source": "slice", "id": slice_id}, {"source": "slice", "id": slice_id}],
-        }, headers=hm)
-        assert r3.status_code == 400 and "至少一段要来自素材库或成片墙" in r3.json()["detail"], r3.text
+        # 3) 全是切片产物 → 201＋自动建「拼接补段」锚点素材（asset_outputs.asset_id NOT NULL
+        #    的挂靠要求；按 file_key 幂等）。跨素材 ⇒ 照旧不点亮 stage_compose。
+        _wall_calls.clear()
+        ps3 = _wall_patched([SLICE_SPEC, SLICE_SPEC, OUT])
+        with ps3[0], ps3[1], ps3[2], ps3[3]:
+            r3 = await client.post("/api/assets/concat", json={
+                "segments": [{"source": "slice", "id": slice_id}, {"source": "slice", "id": slice_id}],
+            }, headers=hm)
+        assert r3.status_code == 201, r3.text
+        anchor_id = r3.json()["asset_id"]
+        anchor_row = await _row_of(AssetItem, anchor_id)
+        assert anchor_row.title.startswith("拼接锚点·"), anchor_row.title
+        anchor_batch = (await _rows(AssetBatch, AssetBatch.id == anchor_row.batch_id))[0]
+        assert anchor_batch.name == "拼接补段"
+        assert anchor_row.stage_compose != "success", "跨素材组装不点亮"
+        logs_all = await _rows(AuditLog, AuditLog.action == "asset.concat")
+        logs3 = [x for x in logs_all if (x.after or {}).get("anchor_created")]
+        assert logs3 and logs3[-1].after["anchor_source"] == "auto_batch", (
+            [ {k: (a.after or {}).get(k) for k in ("via", "anchor_created", "anchor_source")}
+              for a in logs_all ] )
 
         # 4) 交付包/副本不是视频 → 400 点名 kind
         pkg_id = await _seed_output(client, hm, a["id"], kind="package", name="交付包.zip")
@@ -16006,7 +16021,7 @@ def test_concat_segments_wall_path_composes_and_never_pollutes_auto_concat():
         assert r6.json()["via"] == "legacy" and r6.json()["order"] == "asset_first"
         old_audits = [x for x in await _rows(AuditLog, AuditLog.action == "asset.concat")
                       if (x.after or {}).get("via") == "wall"]
-        assert len(old_audits) == 2, "老路径不该再产 via=wall 的审计"
+        assert len(old_audits) == 3, "via=wall 的审计应为 3 条（用例 1/2/3），老路径不计入"
         await client.aclose()
 
     _run(_scenario())
@@ -16090,6 +16105,110 @@ def test_outputs_as_hook_copies_into_hook_prefix_and_rejects_non_video():
             assert r6.status_code == 400 and "最多加 10 条" in r6.json()["detail"], r6.text
             # 不写审计：加钩子不是交付动作
             assert not await _rows(AuditLog, AuditLog.action == "asset.output.as_hook")
+        await client.aclose()
+
+    _run(_scenario())
+
+
+def test_concat_candidate_segment_cuts_source_and_picker_groups_by_project():
+    """选点历史可选拼（2026-11-29 用户口径）：candidate 段＝源片 [start,end] 切片；
+    slice-history-picker 按项目分组带回切片+候选，无权项目整组隐藏。"""
+    _run(_bootstrap())
+
+    VERT = {"duration": 60.0, "width": 720, "height": 1280, "fps": "25/1", "has_audio": True}
+    OUT = {"duration": 8.0, "width": 720, "height": 1280, "fps": "25/1", "has_audio": True}
+
+    async def _file_asset(client, hm, name):
+        with patch("app.api.assets.upload_file_from_path", AsyncMock(return_value=True)), \
+             patch("app.api.assets._ffprobe_duration", lambda p: 10.08):
+            resp = await client.post(
+                "/api/assets/upload/batch",
+                files=[("files", (name, VIDEO_BYTES, "video/mp4"))],
+                headers=hm,
+            )
+        assert resp.status_code == 201, resp.text
+        return resp.json()["items"][0]
+
+    async def _scenario():
+        client, h = await _client_and_headers()
+        hm = h["material"]
+        a = await _file_asset(client, hm, "锚点素材.mp4")
+
+        # 种：项目→剧集→源片→选点候选→切片产物
+        async with dbmod.async_session_factory() as s:
+            proj = Project(name="分组演示剧", created_by=None)
+            s.add(proj)
+            await s.flush()
+            ep = Episode(project_id=proj.id, title="第2集", source_file_key="raw-footage/demo-src.mp4",
+                         av_sync_warning=False)
+            s.add(ep)
+            await s.flush()
+            task = SliceTask(episode_id=ep.id, status="completed", subtitle_align_mask=False)
+            s.add(task)
+            await s.flush()
+            from app.models.material import ClipCandidate
+            cand = ClipCandidate(episode_id=ep.id, clip_index=1, start_time=5.0, end_time=12.5,
+                                 duration=7.5, title="门口对峙", score=8.8, status="completed")
+            s.add(cand)
+            so = SliceOutput(task_id=task.id, file_key="slices/demo/pick.mp4",
+                             file_name="pick.mp4", duration=6.0, resolution="720x1280")
+            s.add(so)
+            await s.commit()
+            cand_id, slice_id = str(cand.id), str(so.id)
+
+        # 无权用户（material 造的公共项目 created_by=None → 全员可见，这里只验组结构）
+        pk = await client.get("/api/assets/slice-history-picker", headers=hm)
+        assert pk.status_code == 200, pk.text
+        body = pk.json()
+        assert body["groups"], "应有分组返回"
+        g0 = body["groups"][0]
+        assert g0["project_name"] == "分组演示剧", g0
+        ep0 = g0["episodes"][0]
+        assert ep0["episode_title"] == "第2集"
+        assert [x["label"] for x in ep0["slices"]] and "第2集｜pick.mp4" in ep0["slices"][0]["label"]
+        assert ep0["candidates"][0]["duration"] == 7.5
+        assert ep0["candidates"][0]["label"].startswith("第2集｜门口对峙")
+
+        # concat：[选点候选, 切片产物] —— 切割发生在下载后（cut_segment_file 被 patch 断言调用）
+        cuts = []
+
+        def _fake_cut(src, start, end, out):
+            cuts.append((float(start), float(end)))
+            with open(out, "wb") as fh:
+                fh.write(b"cut-bytes")
+            return None
+
+        async def _fake_concat(paths, target, out_path):
+            with open(out_path, "wb") as fh:
+                fh.write(b"fake")
+            return None
+
+        with patch("app.api.assets.download_to_file", AsyncMock(return_value=True)), \
+             patch("app.services.asset_compose_service.probe_media",
+                   AsyncMock(side_effect=[VERT, VERT, OUT])), \
+             patch("app.services.asset_compose_service.cut_segment_file", _fake_cut), \
+             patch("app.services.asset_compose_service.concat_segments", _fake_concat), \
+             patch("app.api.assets.upload_file_from_path", AsyncMock(return_value=True)):
+            resp = await client.post("/api/assets/concat", json={
+                "segments": [
+                    {"source": "candidate", "id": cand_id},
+                    {"source": "slice", "id": slice_id},
+                ],
+            }, headers=hm)
+        assert resp.status_code == 201, resp.text
+        body2 = resp.json()
+        assert body2["via"] == "wall" and len(body2["segments"]) == 2
+        assert body2["segments"][0].startswith("选点·门口对峙"), body2
+        assert cuts == [(5.0, 12.5)], "候选段必须按 [start,end] 切"
+        row = (await _rows(AssetOutput, AssetOutput.kind == "composed"))[-1]
+        assert row.composed_from_output_id is None and row.compose_meta is None
+
+        # 候选不存在 → 404
+        r404 = await client.post("/api/assets/concat", json={
+            "segments": [{"source": "candidate", "id": str(uuid.uuid4())},
+                         {"source": "candidate", "id": cand_id}],
+        }, headers=hm)
+        assert r404.status_code == 404 and "选点候选不存在" in r404.json()["detail"], r404.text
         await client.aclose()
 
     _run(_scenario())
