@@ -13499,9 +13499,26 @@ async def _resolve_concat_input(
         end = cand.adjusted_end if cand.adjusted_end is not None else cand.end_time
         if start is None or end is None or end <= start:
             raise HTTPException(status_code=400, detail=f"{label}：候选区间不合法（{start}～{end}）")
+        # 源片桶＝该剧集**切片任务记录的 source_bucket**（切片线在任务上带桶，键里常已含
+        # "raw-footage/" 前缀——2026-11-29 现网实测：想当然用 MINIO_BUCKET_RAW + 原键会变成
+        # raw-footage/raw-footage/... 双前缀 NoSuchKey）。找不到任务就退回 raw 桶并剥前缀。
+        src_bucket = settings.MINIO_BUCKET_RAW
+        src_key = episode.source_file_key
+        task0 = (
+            await db.execute(
+                select(SliceTask)
+                .where(SliceTask.episode_id == cand.episode_id)
+                .order_by(SliceTask.created_at.desc())
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+        if task0 is not None and getattr(task0, "source_bucket", None):
+            src_bucket = task0.source_bucket
+        if src_key.startswith(f"{src_bucket}/"):
+            src_key = src_key[len(src_bucket) + 1:]
         return {
-            "bucket": settings.MINIO_BUCKET_RAW,
-            "file_key": episode.source_file_key,
+            "bucket": src_bucket,
+            "file_key": src_key,
             "file_name": ((cand.title or ("候选" + str(cand.clip_index or "")))[:80]) + ".mp4",
             "label": f"选点·{(cand.title or ('候选' + str(cand.clip_index or '')))[:40]}",
             "candidate": {"start": float(start), "end": float(end)},
