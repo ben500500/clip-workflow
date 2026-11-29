@@ -109,7 +109,7 @@ const OutputComposeModal: React.FC<{
       const k = keyword.trim().toLowerCase();
       const tree: ProjectNode[] = (data.groups || []).map((g) => {
         const mk = (
-          ep: { episode_id: string; episode_title: string; slices?: { id: string; label: string; duration: number | null }[]; candidates?: { id: string; label: string; duration: number | null }[] },
+          ep: { episode_id: string; episode_title: string; source_ok?: boolean; slices?: { id: string; label: string; duration: number | null }[]; candidates?: { id: string; label: string; duration: number | null }[] },
           source: SegSource,
           items: { id: string; label: string; duration: number | null }[],
         ): EpisodeGroup => ({
@@ -117,8 +117,10 @@ const OutputComposeModal: React.FC<{
           title: ep.episode_title,
           rows: items.map((x) => ({
             id: x.id, source,
-            label: `${ep.episode_title}｜${x.label.replace(/^[^｜]+｜/, '')}`,
-            duration: x.duration, resolution: source === 'slice' ? null : null,
+            // 源片已不在库的剧集：选点候选拼不了，行标灰并写明原因（切片历史成品段不受影响）
+            label: `${ep.episode_title}｜${x.label.replace(/^[^｜]+｜/, '')}${source === 'candidate' && ep.source_ok === false ? '｜源片已不在库' : ''}`,
+            duration: x.duration, resolution: null,
+            disabled: source === 'candidate' && ep.source_ok === false,
           })),
         });
         return {
@@ -176,6 +178,32 @@ const OutputComposeModal: React.FC<{
         resolution: r.resolution,
       },
     ]);
+  };
+
+  /** 整组加入：按该组顺序逐条填满剩余段位（上限 3 段）；加不下的点名剩余数 */
+  const addMany = (rows: PickRow[]) => {
+    const room = 3 - segs.length;
+    if (room <= 0) {
+      message.warning('最多拼 3 段');
+      return;
+    }
+    const inSeg = new Set(segs.map((x) => x.key));
+    const fresh = rows.filter((r) => !inSeg.has(`${r.source}:${r.id}`));
+    const take = fresh.slice(0, room);
+    setSegs((prev) => [
+      ...prev,
+      ...take.map((r) => ({
+        key: `${r.source}:${r.id}`,
+        source: r.source,
+        id: r.id,
+        label: `${SOURCE_LABEL[r.source]}·${String(r.label).replace(/^.*?｜/, '')}`,
+        duration: r.duration,
+        resolution: r.resolution,
+      })),
+    ]);
+    if (fresh.length > room) {
+      message.info(`已加满 ${room} 段（上限 3 段），该组还有 ${fresh.length - room} 条没加`);
+    }
   };
 
   const move = (idx: number, delta: number) => {
@@ -278,14 +306,27 @@ const OutputComposeModal: React.FC<{
               </Space>
               <Collapse
                 size="small"
-                defaultActiveKey={sec.eps.slice(0, 1).map((e) => e.episode_id)}
+                // 剧集小分组也默认折叠；组头带「整组加入」按钮（按顺序填满剩余段位）
                 items={sec.eps.map((ep) => ({
                   key: ep.episode_id,
                   label: (
-                    <Text strong style={{ fontSize: 12 }}>
-                      {ep.title}
-                      <Tag style={{ marginInlineStart: 8, marginInlineEnd: 0 }}>{ep.rows.length} 条</Tag>
-                    </Text>
+                    <Space size={6}>
+                      <Text strong style={{ fontSize: 12 }}>
+                        {ep.title}
+                        <Tag style={{ marginInlineStart: 8, marginInlineEnd: 0 }}>{ep.rows.length} 条</Tag>
+                      </Text>
+                      <Button
+                        size="small"
+                        type="link"
+                        style={{ padding: 0 }}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          addMany(ep.rows);
+                        }}
+                      >
+                        整组加入
+                      </Button>
+                    </Space>
                   ),
                   children: (
                     <Table
@@ -410,8 +451,7 @@ const OutputComposeModal: React.FC<{
               ) : (
                 <Collapse
                   size="small"
-                  // 项目大分组：默认展开第一个项目
-                  defaultActiveKey={projects.slice(0, 1).map((p) => p.project_id)}
+                  // 项目大分组：全部默认折叠（2026-11-29 用户口径「默认所有的分组都是折叠的」）
                   items={projects.map((p) => ({
                     key: p.project_id,
                     label: (
