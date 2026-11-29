@@ -283,6 +283,10 @@ const EpisodeDetail: React.FC = () => {
   const [hookVideoNames, setHookVideoNames] = useState<string[]>([]);
   const [hookPendingFiles, setHookPendingFiles] = useState<File[]>([]);
   const [hookPendingNames, setHookPendingNames] = useState<string[]>([]);
+  // 恢复闸：挂载/换集时持久化 effect 先于恢复 effect 跑，空 keys 的 removeItem 会把
+  // 跳转前预写的钩子（成片墙「转去拼接」写进 localStorage.hook_video_<剧集id>）抹掉——
+  // 恢复完本集之前不动存储（2026-11-29 墙口跳转门抓到的真丢失）。
+  const hookHydratedEpRef = useRef<string>('');
   // 「从成片墙选」（2026-11-28）：挑选弹窗开关＋已从成片墙加进来的 output id（防重复加；
   // 只在本页记，刷新后靠「钩子×N」Tag 里的 key 列表说话）。
   const [hookPickerOpen, setHookPickerOpen] = useState(false);
@@ -304,9 +308,9 @@ const EpisodeDetail: React.FC = () => {
     { file_key: string; file_name: string; file_size?: number; preview: string }[]
   >([]);
 
-  // 钩子选择持久化：变化时写 localStorage（为空则清除）
+  // 钩子选择持久化：变化时写 localStorage（为空则清除；恢复闸未开前不动存储）
   useEffect(() => {
-    if (!episodeId) return;
+    if (!episodeId || hookHydratedEpRef.current !== episodeId) return;
     const k = `hook_video_${episodeId}`;
     try {
       if (hookVideoKeys.length > 0) {
@@ -334,6 +338,8 @@ const EpisodeDetail: React.FC = () => {
         }
       }
     } catch { /* 忽略 */ }
+    // 本集恢复完成（读到什么或没有），持久化 effect 从此可写/可清
+    hookHydratedEpRef.current = episodeId;
   }, [episodeId]);
 
   // 选择钩子（文件夹或多选文件）：仅暂存，不立即上传。
