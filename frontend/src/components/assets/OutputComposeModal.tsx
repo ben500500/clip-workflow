@@ -1,18 +1,14 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
-  Alert, Button, Empty, Input, Modal, Space, Table, Tag, Tooltip, Typography, message,
+  Alert, Button, Collapse, Empty, Input, Modal, Space, Spin, Table, Tag, Tooltip, Typography, message,
 } from 'antd';
 import { ArrowDownOutlined, ArrowUpOutlined, DeleteOutlined } from '@ant-design/icons';
 import {
   assetApi,
   type AssetConcatResult,
   type AssetConcatSegment,
-  type AssetItem,
-  type AssetOutput as AssetOutputRow,
 } from '../../api/assets';
-import { variantsApi, type SliceOutputListItem } from '../../api/variants';
 import { durationText } from './AssetBits';
-import GroupedPicker, { type PickerGroup, type PickerRow } from './GroupedPicker';
 
 const { Text } = Typography;
 
@@ -23,42 +19,71 @@ interface Seg {
   source: SegSource;
   id: string;
   label: string;
-  duration: number | null | undefined;
-  resolution: string | null | undefined;
+  duration: number | null;
+  resolution: string | null;
 }
 
-const SOURCE_LABEL: Record<SegSource, string> = { output: '成片', asset: '素材', slice: '切片', candidate: '选点' };
-const SOURCE_COLOR: Record<SegSource, string> = { output: 'geekblue', asset: 'purple', slice: 'cyan', candidate: 'gold' };
+const SOURCE_LABEL: Record<SegSource, string> = {
+  output: '成片', asset: '素材', slice: '切片', candidate: '选点',
+};
+const SOURCE_COLOR: Record<SegSource, string> = {
+  output: 'geekblue', asset: 'purple', slice: 'cyan', candidate: 'gold',
+};
+
+/** 一条可选素材（切片历史/选点历史通用） */
+interface PickRow {
+  id: string;
+  source: SegSource;
+  label: string;
+  duration: number | null;
+  resolution: string | null;
+}
+
+/** 剧集小分组：项目 → 选点历史/切片历史 → 剧集 → 条目（2026-11-29 三级分组） */
+interface EpisodeGroup {
+  episode_id: string;
+  title: string;
+  rows: PickRow[];
+}
+
+interface ProjectNode {
+  project_id: string;
+  project_name: string;
+  candidates: EpisodeGroup[];
+  slices: EpisodeGroup[];
+}
 
 /**
- * 成片墙「转去拼接」弹窗（2026-11-28；11-29 用户口径加分组：「选择切片的时候，你要分组展示，
- * 按项目，然后在下面放素材之类的，其他的也是一样，不能一股脑地展示」）。
+ * 成片墙「转去拼接」弹窗（2026-11-28 建；11-29 三轮改版：项目大分组 → 选点历史/切片历史
+ * → 剧集小分组 → 条目，不再分页签也不一股脑平铺——用户三轮口径）。
  *
- * 三个「再加一段」页签全部走 GroupedPicker：
- *   素材库素材 → 按**批次**分组（素材库的组织单位就是批次）；切片产物 → 按**项目**分组
- *   （数据原生带 project_name→episodes→outputs，行里带剧集名）；成片 → 按**归属素材**分组。
- * 搜索在已加载范围过滤，组内 0 条的组整组隐藏。旧入口（素材抽屉 AssetComposeModal）同日改分组。
+ * 「加为一段」直接在条目行上点（免了先勾选再点按钮的两步）。选点候选是源片上的区间，
+ * 拼接时后端按区间把源片切出来（compose.cut_segment_file）；切片产物是成品文件直接拼。
+ * 顶部已选段可排序/移除，最前一段决定成品画幅；0 元、秒级。
  */
 const OutputComposeModal: React.FC<{
   open: boolean;
   /** 成片墙勾选的成片（1～2 条，勾选顺序＝初始段顺序） */
-  initialOutputs: AssetOutputRow[];
+  initialOutputs: {
+    id: string;
+    file_name: string | null;
+    duration: number | null;
+    resolution: string | null;
+  }[];
   onClose: () => void;
   /** 拼接成功后回调（父层关弹窗＋刷墙） */
   onDone: () => void;
 }> = ({ open, initialOutputs, onClose, onDone }) => {
   const [segs, setSegs] = useState<Seg[]>([]);
-  const [tab, setTab] = useState<SegSource>('asset');
   const [kw, setKw] = useState('');
   const [loading, setLoading] = useState(false);
-  const [groups, setGroups] = useState<PickerGroup[]>([]);
-  const [pickedId, setPickedId] = useState<string | null>(null);
+  const [projects, setProjects] = useState<ProjectNode[]>([]);
   const [busy, setBusy] = useState(false);
   const [result, setResult] = useState<AssetConcatResult | null>(null);
 
   const full = segs.length >= 3;
 
-  /** 每次打开重置：初始段＝勾选顺序；清上一次的结果与页签，防止「显示 A 拼的是 B」 */
+  /** 每次打开重置：初始段＝勾选顺序；清上一次的结果，防止「显示 A 拼的是 B」 */
   useEffect(() => {
     if (!open) return;
     setSegs(
@@ -71,51 +96,58 @@ const OutputComposeModal: React.FC<{
         resolution: o.resolution,
       })),
     );
-    setTab('slice');
     setKw('');
-    setGroups([]);
-    setPickedId(null);
+    setProjects([]);
     setResult(null);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open]);
 
-  const hit = (keyword: string, ...fields: (string | null | undefined)[]) =>
-    !keyword || fields.some((f) => (f || '').toLowerCase().includes(keyword.toLowerCase()));
-
-  const fetchGroups = useCallback(async (keyword: string) => {
+  const fetchTree = useCallback(async (keyword: string) => {
     setLoading(true);
-    setPickedId(null);
     try {
-      // 11-29 用户口径三轮：只要一个「切片产物」列表，选点历史/切片历史作为**分组**
-      // 直接摆在里面（每项目两组，选点在前），不再分页签——翻一下就都在
       const data = await assetApi.sliceHistoryPicker(40);
-      const out: PickerGroup[] = [];
-      (data.groups || []).forEach((g) => {
-        const cand: PickerRow[] = [];
-        const slc: PickerRow[] = [];
-        (g.episodes || []).forEach((ep) => {
-          (ep.candidates || []).forEach((x) => cand.push({
-            id: x.id, label: `${x.label}${x.score != null ? `（分 ${x.score}）` : ''}`,
-            duration: x.duration, resolution: null,
-          }));
-          (ep.slices || []).forEach((x) => slc.push({
-            id: x.id, label: x.label, duration: x.duration, resolution: x.resolution,
-          }));
-        });
-        if (cand.length) out.push({ key: `${g.project_id}:cand`, label: `选点历史｜${g.project_name}`, rows: cand });
-        if (slc.length) out.push({ key: `${g.project_id}:slice`, label: `切片历史｜${g.project_name}`, rows: slc });
-      });
       const k = keyword.trim().toLowerCase();
-      setGroups(
-        k
-          ? out
-              .map((g) => ({ ...g, rows: g.rows.filter((r) => hit(k, String(r.label))) }))
-              .filter((g) => g.rows.length)
-          : out,
-      );
+      const tree: ProjectNode[] = (data.groups || []).map((g) => {
+        const mk = (
+          ep: { episode_id: string; episode_title: string; slices?: { id: string; label: string; duration: number | null }[]; candidates?: { id: string; label: string; duration: number | null }[] },
+          source: SegSource,
+          items: { id: string; label: string; duration: number | null }[],
+        ): EpisodeGroup => ({
+          episode_id: ep.episode_id,
+          title: ep.episode_title,
+          rows: items.map((x) => ({
+            id: x.id, source,
+            label: `${ep.episode_title}｜${x.label.replace(/^[^｜]+｜/, '')}`,
+            duration: x.duration, resolution: source === 'slice' ? null : null,
+          })),
+        });
+        return {
+          project_id: g.project_id || 'none',
+          project_name: g.project_name,
+          candidates: (g.episodes || [])
+            .map((ep) => mk(ep, 'candidate', (ep.candidates || []).map((x) => ({ id: x.id, label: `${x.label}${x.score != null ? `（分 ${x.score}）` : ''}`, duration: x.duration }))))
+            .filter((e) => e.rows.length),
+          slices: (g.episodes || [])
+            .map((ep) => mk(ep, 'slice', (ep.slices || []).map((x) => ({ id: x.id, label: x.label, duration: x.duration }))))
+            .filter((e) => e.rows.length),
+        };
+      });
+      // 搜索：行级过滤，空剧集/空段/空项目逐级隐藏
+      const out = tree
+        .map((p) => ({
+          ...p,
+          candidates: p.candidates
+            .map((e) => ({ ...e, rows: k ? e.rows.filter((r) => String(r.label).toLowerCase().includes(k)) : e.rows }))
+            .filter((e) => e.rows.length),
+          slices: p.slices
+            .map((e) => ({ ...e, rows: k ? e.rows.filter((r) => String(r.label).toLowerCase().includes(k)) : e.rows }))
+            .filter((e) => e.rows.length),
+        }))
+        .filter((p) => p.candidates.length || p.slices.length);
+      setProjects(out);
     } catch (e) {
       message.error((e as Error).message || '列表加载失败');
-      setGroups([]);
+      setProjects([]);
     } finally {
       setLoading(false);
     }
@@ -124,32 +156,26 @@ const OutputComposeModal: React.FC<{
 
   useEffect(() => {
     if (!open) return;
-    void fetchGroups('');
+    void fetchTree('');
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open]);
 
-  const addPicked = () => {
-    const g = groups.find((gg) => gg.rows.some((x) => x.id === pickedId));
-    const r = g && g.rows.find((x) => x.id === pickedId);
-    if (!g || !r) return;
+  const addSeg = (r: PickRow) => {
     if (segs.length >= 3) {
       message.warning('最多拼 3 段');
       return;
     }
-    const src: SegSource = g.key.endsWith(':cand') ? 'candidate' : 'slice';
     setSegs((prev) => [
       ...prev,
       {
-        key: `${src}:${r.id}`,
-        source: src,
+        key: `${r.source}:${r.id}`,
+        source: r.source,
         id: r.id,
-        label: `${SOURCE_LABEL[src]}·${String(r.label).replace(/^.*?｜/, '')}`,
+        label: `${SOURCE_LABEL[r.source]}·${String(r.label).replace(/^.*?｜/, '')}`,
         duration: r.duration,
         resolution: r.resolution,
       },
     ]);
-    setPickedId(null);
-    setGroups((prev) => prev.map((gg) => ({ ...gg, rows: gg.rows.filter((x) => x.id !== r.id) })));
   };
 
   const move = (idx: number, delta: number) => {
@@ -229,6 +255,72 @@ const OutputComposeModal: React.FC<{
     [segs, busy],
   );
 
+  /** 项目面板内容：选点历史/切片历史 两个小节，各自按剧集再分组 */
+  const projectPanel = (p: ProjectNode) => {
+    const sections: { title: string; kind: SegSource; eps: ProjectNode['candidates'] }[] = [
+      { title: '选点历史', kind: 'candidate', eps: p.candidates },
+      { title: '切片历史', kind: 'slice', eps: p.slices },
+    ];
+    return (
+      <Space direction="vertical" size={10} style={{ width: '100%' }}>
+        {sections
+          .filter((sec) => sec.eps.length)
+          .map((sec) => (
+            <div key={sec.title}>
+              <Space size={6} style={{ marginBottom: 6 }}>
+                <Tag color={sec.kind === 'candidate' ? 'gold' : 'cyan'} style={{ marginInlineEnd: 0 }}>
+                  {sec.title}
+                </Tag>
+                <Text type="secondary" style={{ fontSize: 12 }}>
+                  {sec.eps.length} 个剧集 · 共 {sec.eps.reduce((n, e) => n + e.rows.length, 0)} 条
+                  {sec.kind === 'candidate' ? '（拼接时按选点区间把源片切出来）' : ''}
+                </Text>
+              </Space>
+              <Collapse
+                size="small"
+                defaultActiveKey={sec.eps.slice(0, 1).map((e) => e.episode_id)}
+                items={sec.eps.map((ep) => ({
+                  key: ep.episode_id,
+                  label: (
+                    <Text strong style={{ fontSize: 12 }}>
+                      {ep.title}
+                      <Tag style={{ marginInlineStart: 8, marginInlineEnd: 0 }}>{ep.rows.length} 条</Tag>
+                    </Text>
+                  ),
+                  children: (
+                    <Table
+                      rowKey="id"
+                      size="small"
+                      columns={[
+                        { title: '文件', key: 'label', ellipsis: true, render: (_: unknown, r: PickRow) => <Text style={{ fontSize: 12 }}>{r.label.replace(/^[^｜]+｜/, '')}</Text> },
+                        { title: '时长', key: 'duration', width: 72, render: (_: unknown, r: PickRow) => durationText(r.duration) },
+                        { title: '画幅', key: 'resolution', width: 88, render: (_: unknown, r: PickRow) => r.resolution || '-' },
+                        {
+                          title: '', width: 96,
+                          render: (_: unknown, r: PickRow) => (
+                            <Button size="small" type="link" style={{ padding: 0 }} onClick={() => addSeg(r)}>
+                              ＋加为一段
+                            </Button>
+                          ),
+                        },
+                      ]}
+                      dataSource={ep.rows}
+                      pagination={false}
+                    />
+                  ),
+                }))}
+              />
+            </div>
+          ))}
+      </Space>
+    );
+  };
+
+  const totalPickable = projects.reduce(
+    (n, p) => n + p.candidates.reduce((m, e) => m + e.rows.length, 0) + p.slices.reduce((m, e) => m + e.rows.length, 0),
+    0,
+  );
+
   return (
     <Modal
       open={open}
@@ -282,7 +374,7 @@ const OutputComposeModal: React.FC<{
             message={`已选 ${segs.length} 段（最多 3 段）。顺序可调，排在最前的段决定成品画幅；0 元、秒级。`}
           />
           {segs.length === 0 ? (
-            <Empty description="先从下面加一段" />
+            <Empty description="从下面各剧集里点「＋加为一段」" />
           ) : (
             <Table
               rowKey="key"
@@ -299,38 +391,43 @@ const OutputComposeModal: React.FC<{
               <Space size={8}>
                 <Input
                   allowClear
-                  placeholder="在各组里搜"
+                  placeholder="搜文件名/剧集"
                   style={{ width: 220 }}
                   value={kw}
                   onChange={(e) => {
                     setKw(e.target.value);
-                    void fetchGroups(e.target.value);
+                    void fetchTree(e.target.value);
                   }}
                 />
-                <Button
-                  size="small"
-                  type="primary"
-                  ghost
-                  disabled={!pickedId || loading}
-                  onClick={addPicked}
-                >
-                  加为一段
-                </Button>
-                <Tooltip title="选点历史＝短剧切片里跑过选点的候选（拼接时按区间把源片切出来）；切片历史＝已经切出来的成品段。都按项目分组。">
-                  <Text type="secondary" style={{ fontSize: 12 }}>
-                    按项目分组：选点历史＋切片历史
-                  </Text>
-                </Tooltip>
+                <Text type="secondary" style={{ fontSize: 12 }}>
+                  {loading ? '加载中…' : `${projects.length} 个项目 · 共 ${totalPickable} 条可选`}
+                </Text>
               </Space>
-              <GroupedPicker
-                groups={groups}
-                loading={loading}
-                mode="radio"
-                selectedIds={pickedId ? [pickedId] : []}
-                onSelectionChange={(ids) => setPickedId(ids[0] || null)}
-                height={220}
-                emptyText={tab === 'slice' ? '还没有切片历史（短剧切片切过的才有）' : '还没有选点历史（短剧切片里跑过选点的才有）'}
-              />
+              {loading && !projects.length ? (
+                <Spin size="small" style={{ display: 'block', margin: '24px auto' }} />
+              ) : !projects.length ? (
+                <Empty description="还没有切片历史/选点历史（短剧切片切过、选过点的才有）" />
+              ) : (
+                <Collapse
+                  size="small"
+                  // 项目大分组：默认展开第一个项目
+                  defaultActiveKey={projects.slice(0, 1).map((p) => p.project_id)}
+                  items={projects.map((p) => ({
+                    key: p.project_id,
+                    label: (
+                      <Text strong style={{ fontSize: 13 }}>
+                        {p.project_name}
+                        <Tag
+                          style={{ marginInlineStart: 8, marginInlineEnd: 0 }}
+                        >
+                          {p.candidates.reduce((n, e) => n + e.rows.length, 0) + p.slices.reduce((n, e) => n + e.rows.length, 0)} 条
+                        </Tag>
+                      </Text>
+                    ),
+                    children: projectPanel(p),
+                  }))}
+                />
+              )}
             </Space>
           )}
         </Space>
