@@ -91,46 +91,52 @@ MAX_SEGMENTS = 3
 MIN_SEGMENTS = 2
 
 
-def cut_segment_file(src_path: str, start: float, end: float, out_path: str) -> None:
+async def cut_segment_file(src_path: str, start: float, end: float, out_path: str) -> None:
     """把选点候选（源片上的 [start,end] 区间）切成独立文件，供 concat_segments 当一段用。
 
     为什么放适配层而不是引擎：切割是**单段预处理**，不是拼接配方——引擎的
     `concat_segments` 拿到的仍是切好的完整文件，配方唯一性守卫（§9.3）不变。
-    先 `-c copy`（快、无损）；候选区间多半对不齐关键帧，copy 出来时长会飘，
-    所以切完必探时长，偏差超过 0.6s 就回退重编码（慢一点但时长准）。
     三个被守卫禁用的配方串一个都不写（守卫扫裸文本，注释里复述也算数）——照旧绿。
 
-    2026-11-29 用户口径：「切片里面选点的历史和切片的历史都要能选择」——选点候选
-    是时间戳不是文件，这是把时间戳变成可拼段的唯一一步。
+    实现要点（2026-11-29 评审 #1/#2/#3 后重写，每条都是真问题）：
+    - **区间语义**：`-ss start -i src -t (end-start)`。第一版写 `-to end`——`-ss` 作
+      输入选项会把时间戳归零，`-to` 从 0 起算，实际切出 [start, end] 长度的 `end` 秒
+      （错区间、2 倍长），评审用 ffmpeg 实验坐实。
+    - **时长复查两档都做**：copy 档从最近关键帧起拷会偏短；回退重编码档也要复查——
+      否则错区间片段静默交付。
+    - **probe 走 await**（`probe_media` 是 async）+ **subprocess 进 to_thread**：
+      同步 subprocess 直接跑在事件循环上，回退重编码的几十秒会把整个 backend 卡死
+      （评审 #3；对照 `_run_engine_concat` 显式进线程池的既有写法）。
     """
-    import subprocess
-
     if end <= start:
         _fail(400, f"选点区间不合法（{start:.2f}～{end:.2f}）")
     duration = end - start
-    cmd = [
+
+    def _run(cmd):
+        return subprocess.run(cmd, capture_output=True, text=True)
+
+    copy_cmd = [
         "ffmpeg", "-y", "-loglevel", "error",
-        "-ss", f"{start:.3f}", "-i", src_path, "-to", f"{end:.3f}",
+        "-ss", f"{start:.3f}", "-i", src_path, "-t", f"{duration:.3f}",
         "-c", "copy", out_path,
     ]
-    proc = subprocess.run(cmd, capture_output=True, text=True)
+    proc = await asyncio.to_thread(_run, copy_cmd)
     ok = proc.returncode == 0 and os.path.isfile(out_path) and os.path.getsize(out_path) > 0
     drifted = False
     if ok:
-        info = probe_media(out_path)
+        info = await probe_media(out_path)
         got = float(info.get("duration") or 0) if info else 0.0
         drifted = abs(got - duration) > 0.6
     if not ok or drifted:
-        # 关键帧没对齐：回退重编码（时长准优先于速度；拼接本来也会按目标规格重编码）
-        cmd2 = [
+        # 回退重编码（时长准优先于速度；拼接本来也会按目标规格重编码）
+        reenc_cmd = [
             "ffmpeg", "-y", "-loglevel", "error",
-            "-ss", f"{start:.3f}", "-i", src_path, "-to", f"{end:.3f}",
+            "-ss", f"{start:.3f}", "-i", src_path, "-t", f"{duration:.3f}",
             "-c:v", "libx264", "-preset", "veryfast", "-c:a", "aac", out_path,
         ]
-        proc2 = subprocess.run(cmd2, capture_output=True, text=True)
+        proc2 = await asyncio.to_thread(_run, reenc_cmd)
         if proc2.returncode != 0 or not os.path.isfile(out_path) or os.path.getsize(out_path) == 0:
             _fail(502, f"选点片段切割失败：{proc2.stderr[-200:] if proc2.stderr else 'ffmpeg 无输出'}")
-
 
 def _fail(status: int, detail: str) -> None:
     """统一抛 HTTPException。

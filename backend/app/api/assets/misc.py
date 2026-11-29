@@ -12009,7 +12009,16 @@ async def slice_history_picker(
         # 源片在库检查（每剧集一次 stat）：选点候选拼的前提是源片还在；切片历史成品段不受影响
         if ep.source_file_key:
             try:
-                sb = "raw-footage"
+                # 与拼接口同一套桶/键解析（评审 #7：别让 source_ok 与实际可拼性相反）
+                task0 = (
+                    await db.execute(
+                        select(SliceTask)
+                        .where(SliceTask.episode_id == ep.id)
+                        .order_by(SliceTask.created_at.desc())
+                        .limit(1)
+                    )
+                ).scalar_one_or_none()
+                sb = (task0.source_bucket if task0 is not None and task0.source_bucket else "raw-footage")
                 sk = ep.source_file_key
                 if sk.startswith(f"{sb}/"):
                     sk = sk[len(sb) + 1:]
@@ -13453,8 +13462,12 @@ async def _resolve_concat_input(
             episode = (
                 await db.execute(select(Episode).where(Episode.id == task.episode_id))
             ).scalar_one_or_none()
-        if episode is not None:
-            await check_project_access_by_episode(db, episode, current_user)
+        # 隔离链断裂（task/episode 行缺失）＝按 404 处理，fail-open 方向修正
+        # （2026-11-29 评审 #6：此前 task/episode 任一为 None 就跳过整个权限检查——
+        # FK 虽是 CASCADE，手工删行/数据异常时会出现断链，正确方向是查不到链路就 404）
+        if episode is None:
+            raise HTTPException(status_code=404, detail=f"{label}：切片产物不存在或没有文件")
+        await check_project_access_by_episode(db, episode, current_user)
         return {
             "bucket": settings.MINIO_BUCKET_SLICED,
             "file_key": out.file_key,
@@ -13597,17 +13610,23 @@ async def _concat_render(
     for idx, seg in enumerate(segments):
         local = os.path.join(work_dir, f"in_{idx}.mp4")
         ok = await download_to_file(seg["bucket"], seg["file_key"], local)
-        # 选点候选段：下载的是整部源片，先按 [start,end] 切出这一段（-ss/-to 单段
-        # 预处理，见 compose.cut_segment_file——拼接配方仍只有引擎那一份）。
-        # ⚠️ 切割输出必须换一个文件名（11-29 现网实测：同名 in/out ffmpeg 直接拒绝
-        # "Output same as Input"——单测里这函数是 mock，跑不出来；163 真机首拼即 502）。
+        # 下载失败检查必须在候选切割**之前**（评审 #5）：否则下载失败时 ffmpeg 会对
+        # 不存在的文件空跑两遍，报出"切割失败"的天书，掩盖真实的"取回第N段失败"
+        if not ok:
+            raise HTTPException(
+                status_code=502,
+                detail=f"取回第{idx + 1}段失败（{seg['bucket']}/{seg['file_key'][:60]}），稍后重试",
+            )
+        # 选点候选段：下载的是整部源片，下载确认成功后按 [start,end] 切出这一段
+        # （-ss/-t 单段预处理**进 to_thread**，见 compose.cut_segment_file——
+        # 拼接配方仍只有引擎那一份。⚠️ 切割输出必须换文件名：同名 in/out ffmpeg 拒绝，
+        # 11-29 现网首拼 502 的原始事故）。
         if seg.get("candidate"):
             cut_local = os.path.join(work_dir, f"in_{idx}_cut.mp4")
-            compose.cut_segment_file(
+            await compose.cut_segment_file(
                 local, float(seg["candidate"]["start"]), float(seg["candidate"]["end"]), cut_local
             )
             os.replace(cut_local, local)
-        if not ok:
             raise HTTPException(
                 status_code=502,
                 detail=f"取回第{idx + 1}段失败（{seg['bucket']}/{seg['file_key'][:60]}），稍后重试",
