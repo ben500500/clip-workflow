@@ -75,6 +75,7 @@ const OutputComposeModal: React.FC<{
   onDone: () => void;
 }> = ({ open, initialOutputs, onClose, onDone }) => {
   const [segs, setSegs] = useState<Seg[]>([]);
+  const [pickedInTree, setPickedInTree] = useState<string[]>([]);
   const [kw, setKw] = useState('');
   const [loading, setLoading] = useState(false);
   const [projects, setProjects] = useState<ProjectNode[]>([]);
@@ -321,10 +322,11 @@ const OutputComposeModal: React.FC<{
                         style={{ padding: 0 }}
                         onClick={(e) => {
                           e.stopPropagation();
-                          addMany(ep.rows);
+                          const sel = ep.rows.filter((r) => pickedInTree.includes(r.id));
+                          addMany(sel.length ? sel : ep.rows);
                         }}
                       >
-                        整组加入
+                        加入勾选 ({pickedInTree.filter((k) => ep.rows.some((r) => r.id === k)).length || ep.rows.length})
                       </Button>
                     </Space>
                   ),
@@ -336,17 +338,14 @@ const OutputComposeModal: React.FC<{
                         { title: '文件', key: 'label', ellipsis: true, render: (_: unknown, r: PickRow) => <Text style={{ fontSize: 12 }}>{r.label.replace(/^[^｜]+｜/, '')}</Text> },
                         { title: '时长', key: 'duration', width: 72, render: (_: unknown, r: PickRow) => durationText(r.duration) },
                         { title: '画幅', key: 'resolution', width: 88, render: (_: unknown, r: PickRow) => r.resolution || '-' },
-                        {
-                          title: '', width: 96,
-                          render: (_: unknown, r: PickRow) => (
-                            <Button size="small" type="link" style={{ padding: 0 }} onClick={() => addSeg(r)}>
-                              ＋加为一段
-                            </Button>
-                          ),
-                        },
                       ]}
                       dataSource={ep.rows}
                       pagination={false}
+                      rowSelection={{
+                        type: 'checkbox',
+                        selectedRowKeys: pickedInTree,
+                        onChange: (keys) => setPickedInTree(keys.map(String)),
+                      }}
                     />
                   ),
                 }))}
