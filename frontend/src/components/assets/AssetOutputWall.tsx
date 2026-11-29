@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { OutputGuide } from './PanelGuides';
+import OutputComposeModal from './OutputComposeModal';
 import type { OwnerView } from '../../hooks/useOwnerView';
 import { downloadFilesSequentially } from '../../utils/batchDownload';
 import {
@@ -23,6 +24,7 @@ import {
   QuestionCircleOutlined,
   ReloadOutlined,
   RightOutlined,
+  ScissorOutlined,
 } from '@ant-design/icons';
 import {
   assetApi,
@@ -130,6 +132,8 @@ const OutputGrid: React.FC<{
   }, [reloadToken]);
 
   const pickedItems = items.filter((i) => picked.has(i.id));
+  // 墙口「转去拼接」（2026-11-28/29）：勾 1~2 条成片 → 弹窗里再加一段 → POST /assets/concat {segments}
+  const [composeOpen, setComposeOpen] = useState(false);
 
   const openPreview = async (o: AssetOutput) => {
     setPreviewLoading(true);
@@ -189,6 +193,27 @@ const OutputGrid: React.FC<{
         >
           {downloading ? `下载中${downProgress}` : `下载勾选的 ${pickedItems.length} 条`}
         </Button>
+        {/* 墙口「转去拼接」（2026-11-28）：勾 1~2 条成片（顺序＝勾选顺序）→ 弹窗里可再加一段（总 2~3）。
+            交付包/文案文件不是视频，勾了就置灰说人话；拼是 0 元本机 ffmpeg，不占号池不进预算。 */}
+        <Tooltip title={(() => {
+          if (!pickedItems.length) return '先勾选要拼的成片（1~2 条，先勾的排前面）';
+          if (pickedItems.some((o) => o.kind === 'package' || o.kind === 'copy')) return '勾选里有交付包/文案文件，它们不是视频，拼不了';
+          if (pickedItems.length > 2) return '这里最多带 2 条进弹窗（弹窗里总共可拼 3 段），先去掉几条';
+          return '把勾选的成片作为前几段去拼接';
+        })()}>
+          <Button
+            size="small"
+            icon={<ScissorOutlined />}
+            disabled={
+              !pickedItems.length
+              || pickedItems.length > 2
+              || pickedItems.some((o) => o.kind === 'package' || o.kind === 'copy')
+            }
+            onClick={() => setComposeOpen(true)}
+          >
+            转去拼接 ({pickedItems.length})
+          </Button>
+        </Tooltip>
         <Button size="small" disabled={!items.length} onClick={() => setPicked(new Set(items.map((i) => i.id)))}>
           本页全选
         </Button>
@@ -406,6 +431,19 @@ const OutputGrid: React.FC<{
           </Space>
         )}
       </Modal>
+
+      {/* 墙口拼接弹窗（2026-11-28）：勾选状态在本组件——初始段＝勾选的成片
+          （顺序＝勾选顺序）；拼完关窗刷本组列表并清空勾选。 */}
+      <OutputComposeModal
+        open={composeOpen}
+        initialOutputs={pickedItems}
+        onClose={() => setComposeOpen(false)}
+        onDone={() => {
+          setComposeOpen(false);
+          setPicked(new Set());
+          fetchList(page);
+        }}
+      />
     </div>
   );
 };

@@ -113,11 +113,17 @@ const AssetHookPickerModal: React.FC<{
       dataIndex: 'file_name',
       ellipsis: true,
       render: (v: string | null, r) => (
-        <Space size={6}>
+        <Space size={8}>
           {r.thumb_url ? (
-            <img src={r.thumb_url} alt="" style={{ width: 46, height: 26, objectFit: 'cover', borderRadius: 2 }} />
+            <img
+              src={r.thumb_url}
+              alt=""
+              style={{ width: 80, height: 45, objectFit: 'cover', borderRadius: 4, display: 'block' }}
+            />
           ) : (
-            <div style={{ width: 46, height: 26, background: '#f0f0f0', borderRadius: 2 }} />
+            <div style={{ width: 80, height: 45, background: '#f0f0f0', borderRadius: 4, display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
+              <Text type="secondary" style={{ fontSize: 10 }}>无预览图</Text>
+            </div>
           )}
           <Text style={{ fontSize: 12 }}>{v || r.id.slice(0, 8)}</Text>
         </Space>
