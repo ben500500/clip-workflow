@@ -12004,7 +12004,18 @@ async def slice_history_picker(
             gkey,
             {"project_id": pid, "project_name": (proj.name if proj else None) or "未挂项目", "episodes": []},
         )
-        ep_entry = {"episode_id": str(ep.id), "episode_title": ep.title or str(ep.id)[:8], "slices": [], "candidates": []}
+        ep_entry = {"episode_id": str(ep.id), "episode_title": ep.title or str(ep.id)[:8],
+                    "source_ok": True, "slices": [], "candidates": []}
+        # 源片在库检查（每剧集一次 stat）：选点候选拼的前提是源片还在；切片历史成品段不受影响
+        if ep.source_file_key:
+            try:
+                sb = "raw-footage"
+                sk = ep.source_file_key
+                if sk.startswith(f"{sb}/"):
+                    sk = sk[len(sb) + 1:]
+                get_minio_client().stat_object(sb, sk)
+            except S3Error:
+                ep_entry["source_ok"] = False
         if any(str(se) == eid for _, se in slice_ep_ids):
             so = (
                 await db.execute(
@@ -13516,6 +13527,16 @@ async def _resolve_concat_input(
             src_bucket = task0.source_bucket
         if src_key.startswith(f"{src_bucket}/"):
             src_key = src_key[len(src_bucket) + 1:]
+        # 源片不在库（2026-11-29 现网实测：源片被清理的剧集，候选拼到一半 NoSuchKey
+        # 报成天书 502）——这里 stat 一次，不在就白话拒绝：挑切片历史成品段，或重导源片
+        try:
+            get_minio_client().stat_object(src_bucket, src_key)
+        except S3Error:
+            raise HTTPException(
+                status_code=400,
+                detail=f"{label}：这条候选的源片已不在库里（剧集「{episode.title or ''}」的源片可能被清理）——"
+                       "挑它的切片历史成品段，或重新导入源片后再选",
+            )
         return {
             "bucket": src_bucket,
             "file_key": src_key,

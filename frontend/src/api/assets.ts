@@ -2580,6 +2580,8 @@ export interface AssetSliceHistoryPickerResult {
     episodes: {
       episode_id: string;
       episode_title: string;
+      /** false＝该剧集的源片已不在库：选点候选拼不了（切片历史成品段不受影响） */
+      source_ok: boolean;
       slices: { id: string; label: string; duration: number | null; resolution: string | null; created_at: string }[];
       candidates: { id: string; label: string; duration: number | null; score: number | null; clip_type: string | null; created_at: string }[];
     }[];
