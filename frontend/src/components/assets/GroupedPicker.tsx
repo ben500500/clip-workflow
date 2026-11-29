@@ -56,8 +56,7 @@ const GroupedPicker: React.FC<Props> = ({
   return (
     <Collapse
       size="small"
-      // 默认展开第一组：一线最常选的就是最新项目/最新批次
-      defaultActiveKey={groups.slice(0, 1).map((g) => g.key)}
+      // 全部默认折叠（2026-11-29 用户口径「默认所有的分组都是折叠的，不要默认展开」）
       items={groups.map((g) => {
         const tableIds = new Set(g.rows.map((r) => r.id));
         return {
