@@ -16183,10 +16183,18 @@ def test_concat_candidate_segment_cuts_source_and_picker_groups_by_project():
                 fh.write(b"fake")
             return None
 
+        # 11-29 现网 502 教训：切割输出如果和下载的输入同名，ffmpeg 拒绝（"Output same
+        # as Input"）。这里用**真 cut_segment_file**（mock 掉它跑不出这个错）＋假输入文件，
+        # 断言切割产物路径 ≠ 输入路径且文件真的落了盘。
+        def _real_cut_passthrough(src, start, end, out):   # cut_segment_file 是同步函数，别写 async
+            assert os.path.abspath(src) != os.path.abspath(out), "切割输出与输入同名，ffmpeg 会拒绝"
+            cuts.append((float(start), float(end)))
+            with open(out, "wb") as fh:
+                fh.write(b"cut")
         with patch("app.api.assets.download_to_file", AsyncMock(return_value=True)), \
              patch("app.services.asset_compose_service.probe_media",
                    AsyncMock(side_effect=[VERT, VERT, OUT])), \
-             patch("app.services.asset_compose_service.cut_segment_file", _fake_cut), \
+             patch("app.services.asset_compose_service.cut_segment_file", _real_cut_passthrough), \
              patch("app.services.asset_compose_service.concat_segments", _fake_concat), \
              patch("app.api.assets.upload_file_from_path", AsyncMock(return_value=True)):
             resp = await client.post("/api/assets/concat", json={

@@ -13560,11 +13560,15 @@ async def _concat_render(
         local = os.path.join(work_dir, f"in_{idx}.mp4")
         ok = await download_to_file(seg["bucket"], seg["file_key"], local)
         # 选点候选段：下载的是整部源片，先按 [start,end] 切出这一段（-ss/-to 单段
-        # 预处理，见 compose.cut_segment_file——拼接配方仍只有引擎那一份）
+        # 预处理，见 compose.cut_segment_file——拼接配方仍只有引擎那一份）。
+        # ⚠️ 切割输出必须换一个文件名（11-29 现网实测：同名 in/out ffmpeg 直接拒绝
+        # "Output same as Input"——单测里这函数是 mock，跑不出来；163 真机首拼即 502）。
         if seg.get("candidate"):
+            cut_local = os.path.join(work_dir, f"in_{idx}_cut.mp4")
             compose.cut_segment_file(
-                local, float(seg["candidate"]["start"]), float(seg["candidate"]["end"]), local
+                local, float(seg["candidate"]["start"]), float(seg["candidate"]["end"]), cut_local
             )
+            os.replace(cut_local, local)
         if not ok:
             raise HTTPException(
                 status_code=502,
