@@ -2492,12 +2492,24 @@ export type AssetConcatOrder = 'asset_first' | 'second_first';
 export type AssetConcatSecondSource = 'asset' | 'slice';
 
 /** POST /assets/concat —— 两段直拼，不选点、不剪切 */
+export interface AssetConcatSegment {
+  source: AssetConcatSecondSource | 'output' | 'candidate';
+  /** 该来源的行 id（asset_items.id / slice_outputs.id / asset_outputs.id） */
+  id: string;
+}
+
 export interface AssetConcatRequest {
-  /** A 段：产物挂在这条素材名下，stage_compose 也写它 */
-  asset_id: string;
-  second_source: AssetConcatSecondSource;
+  /** 老路径 A 段：产物挂在这条素材名下，stage_compose 也写它。**与 segments 二选一** */
+  asset_id?: string;
+  second_source?: AssetConcatSecondSource;
   /** asset_items.id 或 slice_outputs.id */
-  second_id: string;
+  second_id?: string;
+  /**
+   * 新路径（墙口）：2～3 段按列表顺序拼。锚点素材＝第一段能解析出素材的那一段；
+   * stage_compose 只在所有段同素材且没有切片段时点亮。
+   */
+  segments?: AssetConcatSegment[];
+  /** 仅老路径生效：asset_first＝本条在前 / second_first＝另一段在前 */
   order?: AssetConcatOrder;
   /** 可选：挂回某条生产单；不传就是无主产物（拼接不强制要有生产单） */
   production_id?: string | null;
@@ -2518,11 +2530,16 @@ export interface AssetConcatResult {
   file_size: number | null;
   /** 实际产出画幅，如 720x1280 —— 由排在最前那段决定 */
   resolution: string | null;
-  /** 拼完后的素材状态（通常从 composing 收敛到 ready） */
+  /** 拼完后的素材状态（通常从 composing 收敛到 ready；跨素材组装不动任何素材） */
   asset_status: AssetStatus;
-  order: AssetConcatOrder;
-  /** 两段的可读标签，按实际拼接顺序排 */
+  /** 仅老路径回；segments 路径顺序就是列表顺序，回 null */
+  order: AssetConcatOrder | null;
+  /** 各段的可读标签，按实际拼接顺序排 */
   segments: string[];
+  /** wall＝成片墙 segments 路径；legacy＝老三件 */
+  via: 'wall' | 'legacy';
+  /** 本次有没有把某条素材的 stage_compose 点亮（跨素材组装＝false） */
+  stage_compose_written: boolean;
   elapsed_seconds: number;
   message: string;
 }
