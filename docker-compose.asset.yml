@@ -43,7 +43,10 @@ services:
       <<: *common-env
       DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-clipworkflow}:${POSTGRES_PASSWORD:?请在 .env 中设置 POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-clipworkflow}
       REDIS_URL: redis://:${REDIS_PASSWORD:?请在 .env 中设置 REDIS_PASSWORD}@redis:6379/0
-      MINIO_ENDPOINT: minio:9000
+      # 与主栈同口径参数化（默认 minio:9000＝本地栈零改动；163 由 .env 覆盖为 112——
+      # 11-29 主栈 c224789 只收编了主 compose，素材栈漏了：asset-backend 曾静默回退
+      # 163 旧快照，服务端 copy/cut 落在过期存储上，预览却走 112 外部端点「看着正常」）
+      MINIO_ENDPOINT: ${MINIO_ENDPOINT:-minio:9000}
       MINIO_ACCESS_KEY: ${MINIO_ROOT_USER:-minioadmin}
       MINIO_SECRET_KEY: ${MINIO_ROOT_PASSWORD:?请在 .env 中设置 MINIO_ROOT_PASSWORD}
       MINIO_BUCKET: ${MINIO_BUCKET:-clipworkflow}
@@ -77,7 +80,11 @@ services:
 
   asset-frontend:
     build:
-      context: ./frontend
+      # 163 用独立源码树防根文件互相污染（.env 设 ASSET_FRONTEND_CONTEXT=./frontend-asset，
+      # 那棵树＝wt 版整目录、vite base 钉 /asset-static/）；本地默认 ./frontend 零改动。
+      # 11-29 教训：单树两用时先后建两镜像，素材版根文件会把主 frontend 的 base 带跑
+      #（clip-frontend 曾整站渲染空白，html 指 /asset-static/ 404）。
+      context: ${ASSET_FRONTEND_CONTEXT:-./frontend}
       dockerfile: Dockerfile
       args:
         VITE_PUBLIC_BASE: /asset-static/
