@@ -48,9 +48,26 @@ const AssetHookPickerModal: React.FC<{
       usable.forEach((o) => {
         const key = o.asset_code || 'none';
         if (!byAsset.has(key)) byAsset.set(key, []);
+        // 2026-11-29 用户口径「没有直接的图片预览」：行首直接放预览图（80x45），
+        // 有帧直链就显示，没帧画「无预览图」占位——别让一线只看文件名猜内容
         byAsset.get(key)!.push({
           id: o.id,
-          label: o.file_name || o.id.slice(0, 8),
+          label: (
+            <Space size={8}>
+              {o.thumb_url ? (
+                <img
+                  src={o.thumb_url}
+                  alt=""
+                  style={{ width: 80, height: 45, objectFit: 'cover', borderRadius: 4, display: 'block' }}
+                />
+              ) : (
+                <div style={{ width: 80, height: 45, background: '#f0f0f0', borderRadius: 4, display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
+                  <Text type="secondary" style={{ fontSize: 10 }}>无预览图</Text>
+                </div>
+              )}
+              <Text style={{ fontSize: 12 }}>{o.file_name || o.id.slice(0, 8)}</Text>
+            </Space>
+          ),
           duration: o.duration,
           resolution: o.resolution,
           disabled: existingOutputIds.includes(o.id),
