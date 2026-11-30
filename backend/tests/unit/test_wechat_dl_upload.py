@@ -315,6 +315,26 @@ def _db(stub):
     return db
 
 
+class _FakeSession:
+    """换会话写回用的最小替身（只关心 execute + commit）。"""
+
+    def __init__(self):
+        self.executed = []
+        self.committed = False
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        return False
+
+    async def execute(self, stmt):
+        self.executed.append(str(stmt))
+
+    async def commit(self):
+        self.committed = True
+
+
 def _patch_clients(monkeypatch, *, sign_error=None, post_error=None, submit_result="pt-1",
                    submit_error=None):
     up = MagicMock()
@@ -383,6 +403,65 @@ async def test_upload_s3_failure_is_fail_soft(monkeypatch):
     assert "403" in out.error
     up.sign.assert_awaited_once()
     cli.submit.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_upload_commits_before_network_so_no_idle_transaction(monkeypatch):
+    """网络上传前必须把 refresh 起的事务 commit 掉（11-30：敞着 60s 被 PG 掐线）。"""
+    stub = _task_stub()
+    events = []
+    db = _db(stub)
+
+    async def _commit():
+        events.append("commit")
+
+    db.commit = AsyncMock(side_effect=_commit)
+    up, _cli = _patch_clients(monkeypatch)
+
+    async def _post(*args, **kwargs):
+        events.append("post_file")
+
+    up.post_file = AsyncMock(side_effect=_post)
+
+    await ps.create_upload_prompt_task(
+        db, created_by=None, file_obj=_FakeFile(), file_name="a.mp4", size_bytes=1024,
+    )
+
+    # 落行一次 + 结掉 refresh 的事务一次，然后才允许出网
+    assert events[:2] == ["commit", "commit"]
+    assert events.index("post_file") == 2
+
+
+@pytest.mark.asyncio
+async def test_upload_failure_rewrites_row_when_commit_connection_dies(monkeypatch):
+    """fail-soft 的 commit 踩到断连接：换干净会话写 failed，且绝不向上抛（11-30 事故）。"""
+    from sqlalchemy.exc import SQLAlchemyError
+
+    import app.database as app_db
+
+    stub = _task_stub()
+    db = _db(stub)
+    calls = {"n": 0}
+
+    async def _commit():
+        calls["n"] += 1
+        if calls["n"] == 3:  # 前两次（落行 / 结事务）成功，失败收尾这次炸
+            raise SQLAlchemyError("cannot call PreparedStatement.fetch(): connection is closed")
+
+    db.commit = AsyncMock(side_effect=_commit)
+    _patch_clients(monkeypatch, post_error=uc.UploadError("上传视频到存储失败: ConnectError"))
+
+    fresh = _FakeSession()
+    monkeypatch.setattr(app_db, "async_session_factory", lambda: fresh)
+
+    out = await ps.create_upload_prompt_task(
+        db, created_by=None, file_obj=_FakeFile(), file_name="a.mp4", size_bytes=1024,
+    )
+
+    assert out.status == PT_FAILED
+    assert "ConnectError" in out.error
+    assert fresh.committed is True
+    assert any("wechat_dl_prompt_tasks" in sql for sql in fresh.executed)
 
 
 @pytest.mark.asyncio

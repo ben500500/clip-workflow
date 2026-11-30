@@ -3589,7 +3589,10 @@ async def _create_prompt_task_for_asset(
     if asset.source_kind == SOURCE_FILE:
         if not asset.file_key:
             raise ValueError("素材缺少文件对象，无法反推")
-        # 自有桶在局域网内，智令拉不到 → 必须取回本地再走 doc/125 中转上传
+        # 自有桶在局域网内，智令拉不到 → 必须取回本地再走 doc/125 中转上传。
+        # 取回可能是分钟级 IO：先把当前读事务结掉，别让连接晾着撞
+        # idle_in_transaction_session_timeout=60s（11-30 实锤：上传失败后连收尾都写不回去）
+        await db.commit()
         tmp_dir = os.path.join(tempfile.gettempdir(), f"asset_prompt_{uuid.uuid4().hex}")
         os.makedirs(tmp_dir, exist_ok=True)
         try:
