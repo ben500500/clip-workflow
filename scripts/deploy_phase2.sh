@@ -167,3 +167,16 @@ for s in "${SVC_LIST[@]}"; do
   docker inspect --format '{{.State.Status}}' "$(docker compose ps -q "$s")" >/dev/null 2>&1 || true
 done
 log "✓ 后程部署完成：${SVC_LIST[*]}（日志 $LOG_FILE）"
+
+# ---------- 引擎节点保鲜（与 deploy_server.sh 4.55 同因）----------
+# 163 容器内引擎随重建变新，外部裸二进制节点（112）不会自动更新；需要显式推送。
+if printf '%s' "$SERVICES" | grep -q 'slice-worker'; then
+  if [ "${DRY_RUN:-0}" = "1" ]; then
+    log "[dry-run] 本次含 slice-worker → 部署后将推平节点引擎（scripts/push-engines-to-nodes.py）"
+  elif [ -n "${CLIP_PW:-}" ]; then
+    log "推平节点引擎版本..."
+    python3 scripts/push-engines-to-nodes.py || log "⚠️ 有节点引擎版本未收敛，见上表"
+  else
+    log "提示：本次含 slice-worker。设 CLIP_PW 后跑 python3 scripts/push-engines-to-nodes.py 可自动推平节点引擎，或在「工作节点」页点推送"
+  fi
+fi

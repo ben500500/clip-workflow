@@ -77,6 +77,10 @@ DRY_RUN=0
 # 重建这批容器）并以非零退出。--no-smoke 用于「明知容器在慢慢起来、先放行标记」。
 RUN_SMOKE="${DEPLOY_RUN_SMOKE:-1}"
 
+# 部署尾部是否自动把引擎推平到在线节点（scripts/push-engines-to-nodes.py）。
+# 默认开，但需要环境变量 CLIP_PW；没有密码时只打印提示，绝不阻断部署。
+RUN_ENGINE_PUSH="${DEPLOY_PUSH_ENGINES:-1}"
+
 # 回滚镜像标签清理：每个镜像仓库保留最新 N 个 rollback/lastgood 标签，
 # 且创建时间距今不足 KEEP_DAYS 天的一律不删。--no-prune-rollback 关掉清理。
 PRUNE_ROLLBACK="${DEPLOY_PRUNE_ROLLBACK:-1}"
@@ -113,6 +117,7 @@ for a in "$@"; do
     --no-pull)            PULL_CNB=0 ;;
     --all)                FORCE_ALL=1 ;;
     --no-smoke)           RUN_SMOKE=0 ;;
+    --no-engine-push)     RUN_ENGINE_PUSH=0 ;;
     --no-prune-rollback)  PRUNE_ROLLBACK=0 ;;
     -h|--help)            sed -n '2,20p' "$0"; exit 0 ;;
   esac
@@ -830,6 +835,23 @@ if [ -n "$SERVICES" ]; then
   fi
 else
   log "跳过容器重建"
+fi
+
+# 4.55 引擎节点保鲜（2026-11-30）：上面重建只更新 163 容器内的引擎，外部裸二进制
+#      节点（112 等）的 engines/ 目录仍是旧 slice.py —— 同一份任务配置在两台机器上
+#      行为不同（曾实测：转场开关在 163 引擎里有、在 112 旧引擎里不存在，关了也照做）。
+#      后端的 push-update 通道一直存在（界面「工作节点」的引擎版本列），缺的是没人记得点。
+#      这里在部署尾部自动补推并轮询收敛；无 CLIP_PW 时只提示。
+if [ "$DRY_RUN" != "1" ] && engines_changed "$PREV"; then
+  if [ "$RUN_ENGINE_PUSH" = "1" ] && [ -n "${CLIP_PW:-}" ]; then
+    log "推平节点引擎版本（CLIP_API=http://${REMOTE_HOST}/api）..."
+    CLIP_API="http://${REMOTE_HOST}/api" python3 "$LOCAL_DIR/scripts/push-engines-to-nodes.py" \
+      || log "WARN: 有节点引擎版本未收敛，见上表（节点只在消费推送指令时重算版本，必要时再推一次）"
+  elif [ "$RUN_ENGINE_PUSH" = "1" ]; then
+    log "提示：本次改了引擎，外部节点需推平 → CLIP_PW=xxx python3 scripts/push-engines-to-nodes.py，或在「工作节点」页点推送"
+  else
+    log "跳过引擎节点推平（--no-engine-push）"
+  fi
 fi
 
 # 4.6 单文件 bind mount 生效收口（Issue #244）—— 必须放在重建之后、冒烟之前：
