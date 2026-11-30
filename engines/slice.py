@@ -6114,7 +6114,8 @@ def apply_vert2horiz(source: str, cfg: dict) -> str:
     # 覆盖导致文件损坏（moov atom missing）。各进程写各自文件，互不干扰。
     out_path = f"{source}.vert2horiz-{os.getpid()}.mp4"
     print(f"检测到竖屏素材（{src_w}x{src_h}），执行竖屏转横屏预处理（mode={mode}）…", file=sys.stderr)
-    _stage(f"竖转横预处理中（{src_w}x{src_h} → {vert2horiz_cfg.get('output_size') or '1280x720'}）")
+    # output_size 即本函数上面按 cfg 算出的目标尺寸（形参是 cfg，不是调用方的 vert2horiz_cfg）
+    _stage(f"竖转横预处理中（{src_w}x{src_h} → {output_size}）")
 
     # 人脸检测器在 vert2horiz_crop 内部创建（动态/固定共用）
     detector = vert2horiz_crop.FaceDetector()
