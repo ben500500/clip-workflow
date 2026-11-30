@@ -160,11 +160,14 @@ const ImportHookModal: React.FC<ImportHookModalProps> = ({
         ) : (
           <Upload.Dragger
             multiple
-            accept="video/*"
+            accept="video/*,image/*"
             fileList={[]}
             beforeUpload={(f) => { setFiles((prev) => [...prev, f]); return false; }}
           >
             <p className="ant-upload-text">点击或拖拽视频文件到这里（可多选）</p>
+            <p className="ant-upload-hint" style={{ fontSize: 12 }}>
+              人物三视图／角色卡图片也可以拖进来：自动收进「角色卡」库并选进 ② 投豆包，不占素材、不计费
+            </p>
           </Upload.Dragger>
         )}
         {!!files.length && (
@@ -338,6 +341,37 @@ const SimpleLibrary: React.FC<Props> = ({
           message.warning(`有 ${(res.skipped || []).length} 条没认出来：${(res.skipped || []).slice(0, 2).join('；')}`, 8);
         }
       } else if (files) {
+        // 图片（三视图/定妆照）不走素材导入（11-25 批 W：图片只进「角色卡」库），
+        // 就在这里直接收卡并选进 ②，省得用户照着报错提示再去找一遍入口。
+        const imageFiles = files.filter((f) => /\.(jpe?g|png|webp)$/i.test(f.name));
+        const videoFiles = files.filter((f) => !/\.(jpe?g|png|webp)$/i.test(f.name));
+        if (imageFiles.length) {
+          const cardRes = await assetApi.uploadCards(imageFiles);
+          const okCards = cardRes.items || [];
+          if (okCards.length) {
+            setCardIds((prev) => [
+              ...prev,
+              ...okCards.map((a) => a.id).filter((id) => !prev.includes(id)),
+            ]);
+            message.success(
+              `这 ${okCards.length} 张图已收进「角色卡」库，并自动选进「人物三视图」——到 ② 投豆包就能看到`,
+              8,
+            );
+          }
+          if ((cardRes.failed || []).length) {
+            message.error(
+              (cardRes.failed || []).map((f) => `${f.file_name}：${f.error}`).join('；'),
+              8,
+            );
+          }
+        }
+        if (!videoFiles.length) {
+          // 只传了图：导入这件事做完了，直接送去 ② 挑文案投产
+          setImportOpen(false);
+          setTab('produce');
+          return;
+        }
+        files = videoFiles;
         const res = await assetApi.uploadBatch(
           { files, name, max_duration: REVERSE_TIER, category_id: categoryId ?? undefined },
           setProgress,
