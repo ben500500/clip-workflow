@@ -149,12 +149,16 @@ done
 [ -z "$PRE_FAIL" ] || die "预检失败：[$PRE_FAIL] —— 退出，未动任何容器"
 
 # ---------- SRE M5：recreate 前自动打回滚 tag（F105 手工止血动作固化）----------
+# ⚠️ SVC_IMAGE 的值形如 `repo:latest`，直接拼 `$img:rollback-…` 会得到 `repo:latest:rollback-…`
+#    这种**双冒号非法引用**，docker tag 100% 失败（1130 实测报 Error parsing reference），
+#    等于回滚锚点从来没被打上过。必须先把原 tag 摘掉（与 deploy_server.sh:733 同口径）。
 for s in "${SVC_LIST[@]}"; do
   img="${SVC_IMAGE[$s]}"
-  if docker tag "$img" "$img:rollback-pre-$TS" 2>/dev/null; then
-    log "回滚锚点：$img:rollback-pre-$TS"
+  anchor="${img%:*}:rollback-pre-$TS"
+  if docker tag "$img" "$anchor" 2>/dev/null; then
+    log "回滚锚点：$anchor"
   else
-    log "⚠️ 回滚 tag 失败（继续部署）：$img"
+    log "⚠️ 回滚 tag 失败（继续部署）：$img → $anchor"
   fi
 done
 
