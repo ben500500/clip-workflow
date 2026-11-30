@@ -49,8 +49,13 @@ type Worker struct {
 	// 进度整数节流表：key = taskID|phase -> 上次上报的整数百分比（emitProgress 用，
 	// 防 transfer 逐 chunk 回调造成 Redis 写放大；LastProgress 心跳不受节流影响）
 	progressLast sync.Map
-	// 细粒度状态（2026-11-23）：当前百分比 + 最近文案，用于 STAGE 行上报与去抖
+	// 细粒度状态（2026-11-23）：当前百分比 + 最近文案，用于 STAGE 行上报与去抖。
+	// progressNow 存的是**经 stagePercent 映射后的任务级值**（托盘/菜单展示口径）；
+	// progressRaw 存**各阶段自己的原始 0-100**（key = taskID|phase），供 STAGE 行
+	// 复用——2026-12-01 F169：此前 STAGE 回调拿映射值当原始值再映射一次，
+	// 10+p*0.85 反复复合使界面进度虚爬到不动点 66.7（10→18.5→25.7→…）。
 	progressNow        sync.Map
+	progressRaw        sync.Map
 	progressDetailLast sync.Map
 	// 各任务当前传输方向（download/upload）：transfer 粒度回调下载/上传共用一条，
 	// 靠这张表把 phase 标对（下载占任务进度 0-10、上传 95-100，映射见 stagePercent）
@@ -147,11 +152,9 @@ func (w *Worker) SetCallbacks(
 	})
 	// 引擎细粒度阶段回调（STAGE 行 → 「钩子转码 2/3」「成品 5/10 段切割」等实时文案）
 	w.executor.SetStageCallback(func(taskID string, detail string) {
-		cur := 0.0
-		if p, ok := w.progressNow.Load(taskID); ok {
-			cur = p.(float64)
-		}
-		w.emitProgress(taskID, "ffmpeg", cur, detail)
+		// 取「ffmpeg 阶段的原始百分比」，emitProgress 内部再映射成任务级值。
+		// 绝不能取 progressNow（那是映射后的展示值，二次映射会虚爬到 66.7）。
+		w.emitProgress(taskID, "ffmpeg", w.rawPercent(taskID, "ffmpeg"), detail)
 	})
 	// 已出成品数（OUTPUT 行 → redis outputs_done，前端「已出 N/总数」实时展示）
 	w.executor.SetOutputDoneCallback(func(taskID string, done int) {
@@ -727,6 +730,96 @@ func (w *Worker) requeueStuckTask(rt *RunningTask) {
 	}
 }
 
+// ---------- F172：素材 presigned URL 过期就地重签 ----------
+
+// resignSourceURLs 向后端按任务行重新签发本任务的素材 GET URL 并原地写回 task。
+//
+// 只改 URL，绝不改 Path / 列表顺序 / 角标参数——`hook_assignments` 是按钩子**下标**
+// 引用的，重排会把成品和钩子的对应关系打乱。
+// 重签用 Output.CallbackToken（TTL 86400s 且非一次性），所以任务在队列里躺过
+// 2 小时后 token 仍然可用，缺的只是一组新签名。
+func (w *Worker) resignSourceURLs(ctx context.Context, task *SliceTask) {
+	if task.Output.CallbackToken == "" {
+		w.log("warn", "任务 %s 无回调 Token，跳过素材URL重签", task.TaskID)
+		return
+	}
+	r, err := w.transfer.RefreshSourceURLs(ctx, w.config.BackendURL, task.TaskID, task.Output.CallbackToken)
+	if err != nil {
+		w.log("warn", "任务 %s 素材URL重签失败: %v", task.TaskID, err)
+		return
+	}
+	n := applyResignedSourceURLs(task, r)
+	w.log("info", "任务 %s 素材URL已重签（有效 %d 秒，更新 %d 项）", task.TaskID, r.ExpiresSeconds, n)
+}
+
+// applyResignedSourceURLs 纯函数：把重签结果写回 task，返回实际替换的条数。
+// 后端对不存在的素材回 null/空串，此时保留旧值（旧值至少能让日志说明白了什么）。
+func applyResignedSourceURLs(task *SliceTask, r *SourceURLsPayload) int {
+	if task == nil || r == nil {
+		return 0
+	}
+	n := 0
+	if r.Source.URL != "" {
+		task.Source.URL = r.Source.URL
+		n++
+	}
+	if r.Cover != nil && r.Cover.URL != "" {
+		task.Cover.URL = r.Cover.URL
+		n++
+	}
+	if r.Outro != nil && r.Outro.URL != "" {
+		task.Outro.URL = r.Outro.URL
+		n++
+	}
+	// 下标对齐：后端按同一份 file_key 列表签发，长度应当一致；只覆盖重叠部分。
+	for i := range task.Badges {
+		if i >= len(r.Badges) || r.Badges[i].URL == "" {
+			continue
+		}
+		task.Badges[i].URL = r.Badges[i].URL
+		n++
+	}
+	for i := range task.Hooks {
+		if i >= len(r.Hook) || r.Hook[i].URL == "" {
+			continue
+		}
+		task.Hooks[i].URL = r.Hook[i].URL
+		n++
+	}
+	return n
+}
+
+// downloadMaterial 下载一个素材；仅在 HTTP 403（预签名过期）时重签一次并重试。
+//
+// 404/网络错误不重签——对象不存在时重签只会拿到另一个打不开的地址，白烧一次请求。
+// urlOf 用闭包取当前值（而不是把 URL 当参数传死），重签成功后才能读到**新**地址。
+func (w *Worker) downloadMaterial(
+	ctx context.Context,
+	task *SliceTask,
+	destPath string,
+	label string,
+	urlOf func(*SliceTask) string,
+) error {
+	first := urlOf(task)
+	if first == "" {
+		return fmt.Errorf("%s: 素材地址为空", label)
+	}
+	err := w.transfer.DownloadFile(ctx, first, destPath, task.TaskID)
+	if err == nil || ctx.Err() != nil {
+		return err
+	}
+	if !presignExpired(err) {
+		return err
+	}
+	w.log("warn", "任务 %s %s 下载 403（预签名过期），重签素材URL后重试一次", task.TaskID, label)
+	w.resignSourceURLs(ctx, task)
+	second := urlOf(task)
+	if second == "" || second == first {
+		return err
+	}
+	return w.transfer.DownloadFile(ctx, second, destPath, task.TaskID)
+}
+
 // runTask 执行单个任务
 func (w *Worker) runTask(msg *StreamMessage) {
 	task := msg.Task
@@ -816,6 +909,16 @@ func (w *Worker) runTask(msg *StreamMessage) {
 			}
 			return true
 		})
+		// progressRaw 与 progressLast 同键（taskID|phase），一并回收；
+		// progressNow / progressDetailLast 按裸 taskID 存，此前从未清理
+		w.progressRaw.Range(func(k, _ interface{}) bool {
+			if ks, ok := k.(string); ok && strings.HasPrefix(ks, task.TaskID+"|") {
+				w.progressRaw.Delete(k)
+			}
+			return true
+		})
+		w.progressNow.Delete(task.TaskID)
+		w.progressDetailLast.Delete(task.TaskID)
 		w.transferPhases.Delete(task.TaskID)
 	}()
 
@@ -859,7 +962,8 @@ func (w *Worker) runTask(msg *StreamMessage) {
 	if _, statErr := os.Stat(sourcePath); statErr != nil {
 		w.transferPhases.Store(task.TaskID, "download")
 		w.emitProgress(task.TaskID, "download", 0, "开始下载素材")
-		if err := w.transfer.DownloadFile(taskCtx, task.Source.URL, sourcePath, task.TaskID); err != nil {
+		if err := w.downloadMaterial(taskCtx, task, sourcePath, "素材",
+			func(t *SliceTask) string { return t.Source.URL }); err != nil {
 			w.handleTaskError(taskCtx, task, msg, fmt.Errorf("下载素材失败: %w", err))
 			return
 		}
@@ -875,7 +979,14 @@ func (w *Worker) runTask(msg *StreamMessage) {
 			continue
 		}
 		badgePath := filepath.Join(taskDir, fmt.Sprintf("badge_%d.png", i))
-		if err := w.transfer.DownloadFile(taskCtx, b.URL, badgePath, task.TaskID); err != nil {
+		idx := i
+		if err := w.downloadMaterial(taskCtx, task, badgePath, fmt.Sprintf("角标图片(%d)", idx),
+			func(t *SliceTask) string {
+				if idx >= len(t.Badges) {
+					return ""
+				}
+				return t.Badges[idx].URL
+			}); err != nil {
 			w.handleTaskError(taskCtx, task, msg, fmt.Errorf("下载角标图片失败(%d): %w", i, err))
 			return
 		}
@@ -894,7 +1005,8 @@ func (w *Worker) runTask(msg *StreamMessage) {
 			}
 		}
 		coverPath := filepath.Join(taskDir, "cover"+coverExt)
-		if err := w.transfer.DownloadFile(taskCtx, task.Cover.URL, coverPath, task.TaskID); err != nil {
+		if err := w.downloadMaterial(taskCtx, task, coverPath, "封面图片",
+			func(t *SliceTask) string { return t.Cover.URL }); err != nil {
 			w.handleTaskError(taskCtx, task, msg, fmt.Errorf("下载封面图片失败: %w", err))
 			return
 		}
@@ -915,7 +1027,14 @@ func (w *Worker) runTask(msg *StreamMessage) {
 			}
 		}
 		hookPath := filepath.Join(taskDir, fmt.Sprintf("hook_%d%s", i, hookExt))
-		if err := w.transfer.DownloadFile(taskCtx, task.Hooks[i].URL, hookPath, task.TaskID); err != nil {
+		idx := i
+		if err := w.downloadMaterial(taskCtx, task, hookPath, fmt.Sprintf("钩子视频(%d)", idx),
+			func(t *SliceTask) string {
+				if idx >= len(t.Hooks) {
+					return ""
+				}
+				return t.Hooks[idx].URL
+			}); err != nil {
 			w.handleTaskError(taskCtx, task, msg, fmt.Errorf("下载钩子视频失败: %w", err))
 			return
 		}
@@ -931,7 +1050,8 @@ func (w *Worker) runTask(msg *StreamMessage) {
 			}
 		}
 		outroPath := filepath.Join(taskDir, "outro"+outroExt)
-		if err := w.transfer.DownloadFile(taskCtx, task.Outro.URL, outroPath, task.TaskID); err != nil {
+		if err := w.downloadMaterial(taskCtx, task, outroPath, "片尾视频",
+			func(t *SliceTask) string { return t.Outro.URL }); err != nil {
 			w.handleTaskError(taskCtx, task, msg, fmt.Errorf("下载片尾视频失败: %w", err))
 			return
 		}
@@ -1415,6 +1535,19 @@ func stagePercent(phase string, percent float64) float64 {
 	}
 }
 
+// rawPercent 读回某阶段「上次上报的原始 0-100 百分比」。
+// STAGE 行只带文案不带百分比，复用当前进度时必须取原始值再交给 emitProgress，
+// 取错成 progressNow（映射后展示值）会让 10+p*0.85 反复复合，进度虚爬到不动点 66.7。
+// 见 2026-12-01 F169 与 engine_stream_test 里的守护用例。
+func (w *Worker) rawPercent(taskID, phase string) float64 {
+	if p, ok := w.progressRaw.Load(taskID + "|" + phase); ok {
+		if v, ok := p.(float64); ok {
+			return v
+		}
+	}
+	return 0
+}
+
 // emitProgress 上报进度（写入 Redis 供后端查询真实进度 + 刷新卡死检测心跳）。
 // 2026-11-20 评审改造：
 //  1. 百分比经 stagePercent 映射为任务级单调值；
@@ -1434,7 +1567,9 @@ func (w *Worker) emitProgress(taskID, phase string, percent float64, detail stri
 	staged := stagePercent(phase, percent)
 	key := taskID + "|" + phase
 	pct := int(staged)
-	// 记录当前百分比（STAGE 行上报细粒度文案时需要）
+	// 原始百分比按阶段存一份（STAGE 行复用时不能再被映射一次）
+	w.progressRaw.Store(key, percent)
+	// 记录任务级当前百分比（STAGE 行上报细粒度文案时需要）
 	w.progressNow.Store(taskID, staged)
 	prevDetail := ""
 	if d, ok := w.progressDetailLast.Load(taskID); ok {

@@ -17,6 +17,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 from typing import Optional
 
 # 允许导入同目录下的竖屏转横屏引擎（vert2horiz_crop.py 依赖 OpenCV）
@@ -764,7 +766,170 @@ def _fallback_libx264_args(args, threads):
     return list(args)[:i] + libx264_block + list(args)[j:]
 
 
-def run_ffmpeg(args, timeout=3600, threads=1):
+# ---------------------------------------------------------------------------
+# 长 ffmpeg 阶段 → worker 心跳（2026-12-01 F171 同类隐患根修）
+#
+# slice-worker 只认引擎 stdout 的三种前缀行来判断任务还活着
+# （slice-worker/task_executor.go parseEngineLine → worker.go emitProgress 刷新
+# LastProgress），stuckTaskLoop 按 worker.json 的 stuck_task_minutes（现网 30 分钟）
+# 判卡死强杀重投，max_retries=2 耗尽后任务判 failed。
+#
+# 本文件 run_ffmpeg 的 11 个调用点里有多个「整片级」重编码：角标预叠加到源片
+# （5235 附近）、打码/文字叠加、拼接、片尾转码。原来一律 subprocess.run 阻塞等待，
+# 期间引擎 stdout 一条心跳都不发——20 分钟级源在 6 核配额上单段就能跑过 30 分钟，
+# 与 11-30 竖转横被误杀是同一机制（竖转横侧已由 vert2horiz_crop.run_ffmpeg_with_heartbeat
+# 单独修好，这里补上切片主线共用的咽喉）。
+#
+# 三条实现取舍：
+#   1. 进度走 `-progress <临时文件>` 而不是 `pipe:1`：run_ffmpeg 的 stdout 语义
+#      完全不变（有朝一日调用方读 proc.stdout 也不会被进度行污染）；
+#   2. 只发 STAGE 不发 PROGRESS：数字进度归切片主循环（按分片数，13 处
+#      print("PROGRESS:...")）所有，编码段报百分比会让进度条来回跳；
+#   3. 只在 out_time 真的前进时发、且按 HB_MIN_INTERVAL_S 节流：定时无条件发等于
+#      把 stuckTaskLoop 的防挂起保护废掉（#242 的语义），真卡死必须照样能被杀。
+#
+# 顺带统一注入 -nostats：ffmpeg 的 stats 行是用 \r 反复刷同一行、整段编码可以一条
+# \n 都没有。worker 侧旧版用 bufio.Scanner 读管道，攒够 64KB 抛 ErrTooLong 后
+# 静默停止排空 → 管道写满把 ffmpeg 憋停（F171 根因，见 slice-worker/engine_stream.go）。
+# 引擎侧不再往管道灌 \r 流，等于对「只更新了引擎、没换 Go 二进制」的节点也自保。
+# ---------------------------------------------------------------------------
+HB_MIN_INTERVAL_S = 15.0
+
+
+def _hms(microseconds):
+    """微秒 → HH:MM:SS（心跳文案里的 ffmpeg 输出时间点）。"""
+    s = int(microseconds) // 1000000
+    return f"{s // 3600:02d}:{s % 3600 // 60:02d}:{s % 60:02d}"
+
+
+def _parse_out_time_us(line):
+    """ffmpeg -progress 行 → 输出时间点（微秒）；不是时间点返回 -1。
+
+    三种写法都要认：out_time_us=（微秒整数）、out_time_ms=（历史上同样是微秒，
+    不是毫秒）、out_time=00:01:02.034567（秒表串）。整片级 ffmpeg 会打全这三种，
+    只认其中一种会导致心跳永远不触发（12-01 首版就栽在只匹配 out_time=）。
+    """
+    if line.startswith(b"out_time_us=") or line.startswith(b"out_time_ms="):
+        try:
+            return int(line.split(b"=", 1)[1])
+        except (ValueError, IndexError):
+            return -1
+    if line.startswith(b"out_time="):
+        txt = line.split(b"=", 1)[1].decode(errors="replace").strip()
+        try:
+            h, m, rest = txt.split(":")
+            sec, frac = (rest.split(".") + [""])[:2]
+            return ((int(h) * 3600 + int(m) * 60 + int(sec)) * 1000000
+                    + int((frac + "000000")[:6]))
+        except (ValueError, IndexError):
+            return -1
+    return -1
+
+
+class StageBeat:
+    """节流心跳发报器：调用方只在观察到推进（帧号/采样点前进）时 beat。
+
+    cv2 逐帧检测循环（字幕区域/时间窗/语音窗）共用，语义与
+    vert2horiz_crop.Heartbeat 一致，刻意不做定时无条件发。
+    """
+
+    def __init__(self, label):
+        self.label = label
+        self.started = time.time()
+        self._last = 0.0
+
+    def beat(self, done=None, total=None, force=False):
+        now = time.time()
+        if not force and now - self._last < HB_MIN_INTERVAL_S:
+            return False
+        self._last = now
+        el = int(now - self.started)
+        seg = f" {done}/{total}" if (done is not None and total) else ""
+        print(f"STAGE:{self.label}{seg}（已 {el // 60}分{el % 60:02d}秒）", flush=True)
+        return True
+
+
+class _ProgressFileHeartbeat:
+    """后台轮询 ffmpeg -progress 落盘文件，out_time 前进才发 STAGE 心跳。"""
+
+    def __init__(self, path, label):
+        self.path = path
+        self.label = label
+        self.started = time.time()
+        self._stop = threading.Event()
+        self._thread = None
+        self._pos = 0
+        self._last_out = -1
+        self._last_beat = 0.0
+
+    def start(self):
+        self._thread = threading.Thread(target=self._loop, daemon=True)
+        self._thread.start()
+
+    def stop(self):
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=5)
+
+    def _loop(self):
+        while not self._stop.wait(2.0):
+            try:
+                with open(self.path, "rb") as f:
+                    f.seek(self._pos)
+                    data = f.read()
+            except OSError:
+                return
+            cut = data.rfind(b"\n")
+            if cut < 0:
+                continue  # 还没读满一整行，等下轮
+            self._pos += cut + 1
+            out_us = -1
+            for line in data[:cut].split(b"\n"):
+                v = _parse_out_time_us(line)
+                if v > out_us:
+                    out_us = v
+            if out_us <= self._last_out:
+                continue  # 没推进 → 不发心跳，把真卡死留给看门狗
+            self._last_out = out_us
+            now = time.time()
+            if now - self._last_beat < HB_MIN_INTERVAL_S:
+                continue
+            self._last_beat = now
+            el = int(now - self.started)
+            print(
+                f"STAGE:{self.label}（out {_hms(out_us)}，"
+                f"已 {el // 60}分{el % 60:02d}秒）",
+                flush=True,
+            )
+
+
+def _with_progress_file(args, progress_path):
+    """给 ffmpeg 命令插入进度输出（全局选项必须紧跟程序名）。
+
+    非 ffmpeg 命令、或调用方自己已经写了 -progress 的，原样返回、不接管心跳。
+    """
+    if not args or os.path.basename(args[0]) != "ffmpeg" or "-progress" in args:
+        return args, False
+    opts = ["-nostdin", "-hide_banner", "-nostats", "-progress", progress_path]
+    return [args[0]] + opts + list(args[1:]), True
+
+
+def _run_ffmpeg_with_heartbeat(args, timeout, env, stage_label):
+    """subprocess.run（stdout/stderr 照旧 PIPE）+ 进度文件心跳。"""
+    with tempfile.TemporaryDirectory(prefix="clip-ffprog-") as tmp_dir:
+        path = os.path.join(tmp_dir, "progress.txt")
+        run_args, injected = _with_progress_file(args, path)
+        hb = _ProgressFileHeartbeat(path, stage_label)
+        if injected:
+            hb.start()
+        try:
+            return subprocess.run(run_args, stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE, timeout=timeout, env=env)
+        finally:
+            hb.stop()
+
+
+def run_ffmpeg(args, timeout=3600, threads=1, stage_label="FFmpeg 编码中"):
     # 若未显式设置 -threads，则追加（避免并发切片抢占过多 CPU）。
     # 注意：args 以 "ffmpeg" 可执行文件开头，插入必须放在可执行文件之后，
     # 否则 args[0] 变成 "-threads" 会被 subprocess 当作可执行文件
@@ -779,8 +944,7 @@ def run_ffmpeg(args, timeout=3600, threads=1):
     # （仅个别字正常）；宿主 sh 环境（无 LC_CTYPE）渲染完全正常。
     # 统一剔除 LC_* / LANG，保证 drawtext 与 libass 的字体选择不受 locale 干扰。
     env = {k: v for k, v in os.environ.items() if not k.startswith(("LC_", "LANG"))}
-    proc = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                          timeout=timeout, env=env)
+    proc = _run_ffmpeg_with_heartbeat(args, timeout, env, stage_label)
     if proc.returncode != 0:
         stderr_txt = proc.stderr.decode(errors="replace")
         # 硬件编码器（videotoolbox/nvenc）探测时可得，但运行时可能不可用
@@ -789,7 +953,8 @@ def run_ffmpeg(args, timeout=3600, threads=1):
         sw_args = _fallback_libx264_args(args, threads)
         if sw_args is not None:
             print("[FFMPEG] 硬件编码器运行失败，回退软件 libx264 重试", file=sys.stderr)
-            proc2 = subprocess.run(sw_args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout)
+            proc2 = _run_ffmpeg_with_heartbeat(sw_args, timeout, env,
+                                               stage_label + "（软编回退）")
             if proc2.returncode == 0:
                 return proc2
             # 回退也失败：合并硬件原命令与回退命令两侧的 stderr，报错信息更清晰
@@ -2609,8 +2774,10 @@ def detect_speech_windows(video_path: str,
         "-f", "null", "-",
     ]
     try:
-        proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                              timeout=3600)
+        # 整片音频解码跑 silencedetect，20 分钟级源可以静默几十分钟 → 走带心跳的
+        # 封装（进度落临时文件，不碰这条命令的 stdout：它的输出本来就是 `-`）。
+        proc = _run_ffmpeg_with_heartbeat(
+            cmd, 3600, None, "语音静音检测（整片解码）")
     except Exception:
         return []
     out = proc.stderr.decode(errors="replace")
@@ -3565,7 +3732,12 @@ def detect_subtitle_temporal_windows(video: str, region: tuple[int, int, int, in
         # 字幕文字多为金色/黄色/白字，而画面背景/人物即便很杂也很少大片纯金/纯白像素，
         # 用该信号判断字幕是否在场远比 Canny 边缘可靠（边缘会被繁忙背景常年拉高）。
         present = []  # (t, score)
+        hb = StageBeat("字幕时间窗检测")
         for i in range(n):
+            # 每个采样点算一次「真实推进」，按 HB_MIN_INTERVAL_S 节流发 STAGE。
+            # 这条循环最多 600 个 seek+read+半屏 numpy，长视频实测 15-45 分钟，
+            # 原来整段一个字都不发 → 撞上 30 分钟看门狗（F171 同类）。
+            hb.beat(i + 1, n)
             t = min(duration - 0.01, i * step)
             cap.set(cv2.CAP_PROP_POS_MSEC, t * 1000.0)
             ok, frame = cap.read()
@@ -3794,7 +3966,11 @@ def detect_subtitle_dynamic_regions(video: str, srt: str) -> Optional[list[tuple
         cap = cv2.VideoCapture(video)
         if not cap.isOpened():
             return None
-        for rec in records:
+        # 每条 SRT cue 都要 seek + 抽 2~3 帧 + 全宽 numpy 掩码；20 分钟剧实测
+        # 800-1500 条 ≈ 15-40 分钟全程静默（F171 同类隐患），按推进节流发心跳。
+        hb = StageBeat("动态字幕区域检测")
+        for idx, rec in enumerate(records, 1):
+            hb.beat(idx, len(records))
             s = float(rec["start"])
             e = float(rec["end"])
             if e <= s:

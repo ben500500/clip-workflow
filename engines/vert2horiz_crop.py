@@ -163,8 +163,17 @@ def run_ffmpeg_with_heartbeat(cmd, label):
     """
     if cmd[:1] != ["ffmpeg"]:
         cmd = ["ffmpeg"] + list(cmd)
-    # 全局选项紧跟程序名，避免落到输出文件之后被当成输出选项
-    full = [cmd[0], "-progress", "pipe:1"] + cmd[1:]
+    # 全局选项紧跟程序名，避免落到输出文件之后被当成输出选项。
+    # 2026-12-01 F171 配套（引擎侧自保，不依赖 worker 版本）：
+    #   -nostats     关掉 ffmpeg 用 \r 刷新的进度行。worker 侧旧版按 \n 分行读
+    #                stderr，攒够 64KB 就抛 ErrTooLong 停止排空 → 管道写满把
+    #                ffmpeg 憋停（编码开始约 4~5 分钟），心跳断供后被看门狗误杀。
+    #                进度已由 -progress pipe:1 提供，stats 纯属噪音与风险源。
+    #   -hide_banner 省掉每次调用 ~1.5KB 的版本横幅。
+    #   -nostdin     明确不读 stdin，避免继承的终端/管道把子进程挂住。
+    # 实测（ffmpeg 6.1 / 9.0 一致）：加这三个全局参数后 -progress 仍正常吐
+    # out_time_us，stderr 只剩少量日志，长编码不再填满管道。
+    full = [cmd[0], "-nostdin", "-hide_banner", "-nostats", "-progress", "pipe:1"] + cmd[1:]
 
     total = duration_seconds(cmd[cmd.index("-i") + 1]) if "-i" in cmd else 0.0
     hb = Heartbeat(label)
@@ -302,10 +311,15 @@ def sample_avg_face(detector, video_path, src_w, src_h, max_frames=FIXED_SAMPLE_
     step = max(1, total // max_frames)
     bboxes = []
     idx = 0
+    # 顺序解码整片只为抽 max_frames 帧：20 分钟源实测 5-15 分钟全程无输出，
+    # 同样会撞上 worker 的 30 分钟看门狗（F171 同类隐患）。逐帧读成功算一次
+    # 推进，由 Heartbeat 按 HB_MIN_INTERVAL_S 节流发 STAGE。
+    hb = Heartbeat("固定裁切人脸抽样")
     while True:
         ret, frame = cap.read()
         if not ret:
             break
+        hb.beat(min(HB_MAX_RATIO, idx / total))
         if idx % step == 0:
             faces = detector.detect(frame)
             main = pick_main_face(faces)
