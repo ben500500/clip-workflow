@@ -68,7 +68,10 @@ if [ "$DRY_RUN" = "1" ]; then
   for s in "${SVC_LIST[@]}"; do
     case "${SVC_IMAGE[$s]}" in
       clip-backend*)    echo "    $s: docker run --rm --entrypoint python3 ${SVC_IMAGE[$s]} -c 'import app.main'" ;;
-      clip-slice-worker*) echo "    $s: docker run --rm --entrypoint /bin/sh ${SVC_IMAGE[$s]} -c 'test -f /app/engines/slice.py && test -x /app/slice-worker'" ;;
+      clip-slice-worker*) echo "    $s: docker run --rm --entrypoint /bin/sh ${SVC_IMAGE[$s]} -c 'test -f /app/engines/slice.py && test -x /app/slice-worker'"
+                          echo "    $s: 镜像内引擎冒烟（同镜像只做一次）"
+                          echo "        - python3 /app/engines/tests/test_vert2horiz_entry_smoke.py   # 必须 exit 0"
+                          echo "        - python3 /app/engines/tests/test_slice_ffmpeg_heartbeat.py   # exit 0 通过 / 3 跳过(缺 ffmpeg) / 其它失败" ;;
       clip-frontend*)   echo "    $s: docker run --rm --entrypoint /bin/sh ${SVC_IMAGE[$s]} -c 'nginx -t'" ;;
       *)                echo "    $s: （无专属预检，仅镜像存在性检查）" ;;
     esac
@@ -111,6 +114,51 @@ log "构建完成且 ${#SVC_LIST[@]} 个镜像全部就位"
 
 # ---------- 闸门 3（G3）：镜像内预检——任何容器被动之前 ----------
 PRE_FAIL=""
+
+# 引擎冒烟按镜像只跑一次：slice-worker 与 slice-worker-2 共用 clip-slice-worker:latest，
+# 重复跑同一份真编码用例没有额外信息量。
+declare -A SMOKE_DONE
+run_engine_smoke() {
+  local s="$1"
+  local img="$2"
+  local rc=0
+  if [ -n "${SMOKE_DONE[$img]:-}" ]; then
+    log "  - $s：镜像 $img 的引擎冒烟已跑过，跳过"
+    return 0
+  fi
+  SMOKE_DONE["$img"]=1
+
+  # 1) 竖转横入口冒烟：拦住 bd86eed 那一类「形参叫 cfg、函数体写 vert2horiz_cfg」的
+  #    NameError。无第三方依赖，任何情况都必须 exit 0——它是 1130 五个任务全灭的守门人。
+  docker run --rm --entrypoint python3 "$img" \
+    /app/engines/tests/test_vert2horiz_entry_smoke.py \
+    >"logs/smoke-entry-$s-$TS.log" 2>&1 || rc=$?
+  if [ "$rc" = "0" ]; then
+    log "  ✓ $s 竖转横入口冒烟通过"
+  else
+    PRE_FAIL="$PRE_FAIL $s"
+    log "  ✗ $s 竖转横入口冒烟失败（rc=$rc，logs/smoke-entry-$s-$TS.log）："
+    tail -8 "logs/smoke-entry-$s-$TS.log" >&2
+  fi
+
+  # 2) run_ffmpeg 心跳冒烟（F171 同类回归，含一次真 1080p 编码）。
+  #    rc=3 是「镜像里缺 ffmpeg/ffprobe」的主动跳过——**按跳过处理，绝不当通过**，
+  #    否则这道闸门就退化成没跑（本机 pytest 缺失导致假绿的教训）。
+  rc=0
+  docker run --rm --entrypoint python3 "$img" \
+    /app/engines/tests/test_slice_ffmpeg_heartbeat.py \
+    >"logs/smoke-hb-$s-$TS.log" 2>&1 || rc=$?
+  case "$rc" in
+    0) log "  ✓ $s run_ffmpeg 心跳冒烟通过" ;;
+    3) log "  ⚠️ $s 心跳冒烟被跳过（rc=3：镜像缺 ffmpeg/ffprobe）——不算通过，人工确认镜像" ;;
+    *)
+      PRE_FAIL="$PRE_FAIL $s"
+      log "  ✗ $s run_ffmpeg 心跳冒烟失败（rc=$rc，logs/smoke-hb-$s-$TS.log）："
+      tail -8 "logs/smoke-hb-$s-$TS.log" >&2
+      ;;
+  esac
+}
+
 for s in "${SVC_LIST[@]}"; do
   img="${SVC_IMAGE[$s]}"
   case "$img" in
@@ -129,7 +177,8 @@ for s in "${SVC_LIST[@]}"; do
     clip-slice-worker*)
       log "预检 $s：engines/slice.py + 主程序存在性..."
       if docker run --rm --entrypoint /bin/sh "$img" -c "test -f /app/engines/slice.py && test -x /app/slice-worker" >/dev/null 2>&1; then
-        log "  ✓ $s"
+        log "  ✓ $s 文件就位"
+        run_engine_smoke "$s" "$img"
       else
         PRE_FAIL="$PRE_FAIL $s"
         log "  ✗ $s 镜像内引擎/主程序缺失"

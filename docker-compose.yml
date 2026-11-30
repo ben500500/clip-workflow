@@ -551,6 +551,11 @@ services:
     image: clip-slice-worker:latest
     container_name: clip-slice-worker
     restart: unless-stopped
+    # init 进程（F159）：worker 用 subprocess 起 ffmpeg，Go 侧只 wait 自己 Popen 的那层，
+    # 孙子进程（ffmpeg 被 SIGKILL 后）在本容器无 reaper 时变僵尸留在 PID 1 的 children 里。
+    # 没有 init 时 docker compose down/recreate 要等满 stop_grace_period（15m）才强杀，
+    # 部署窗口被凭空拉长 15 分钟。docker-init 会 reap 僵尸并转发信号。
+    init: true
     # 优雅退出窗口：SIGTERM 后等待当前任务完成再退出（worker 会停止认领新任务），
     # 避免强杀正在处理的任务导致临时目录残留
     stop_grace_period: 15m
@@ -599,6 +604,8 @@ services:
     image: clip-slice-worker:latest
     container_name: clip-slice-worker-2
     restart: unless-stopped
+    # init：同 slice-worker（F159，reap ffmpeg 孤儿僵尸 + 让 recreate 不再等满 15m 宽限期）
+    init: true
     stop_grace_period: 15m
     # CPU 限额：同 slice-worker（评审 P1-1，deploy 形态便于与 override 合并）
     deploy:
