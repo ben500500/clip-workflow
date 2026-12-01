@@ -30,8 +30,11 @@ MODEL_NAME = os.getenv("API_MODEL_NAME", "qwen-plus")
 # 画面理解（Frame Analysis）配置：本地 Ollama 视觉模型，默认关闭
 FRAME_ANALYSIS_ENABLED = os.getenv("FRAME_ANALYSIS_ENABLED", "false").strip().lower() in ("1", "true", "yes")
 
-# 画面理解视觉模型提供商：`ollama`（本地 MiniCPM-V，默认）/ `llm`（在线 OpenAI 兼容视觉模型，如 Agnes agnes-2.0-flash）
-FRAME_ANALYSIS_PROVIDER = os.getenv("FRAME_ANALYSIS_PROVIDER", "ollama").strip().lower()
+# 画面理解视觉模型提供商：`llm`（在线 OpenAI 兼容视觉模型，默认）/ `ollama`（本地 MiniCPM-V）
+# 12-01 默认由 ollama 改 llm：163 的 clip-ollama 从未 pull 过任何模型（`ollama list` 空、
+#   19 天 0 次 /api/generate），落到本地链路只会 404×3 后静默返回 None＝画面理解等于没做。
+#   要走本地必须先 `ollama pull openbmb/minicpm-v4.6` 再把本变量设回 ollama。
+FRAME_ANALYSIS_PROVIDER = os.getenv("FRAME_ANALYSIS_PROVIDER", "llm").strip().lower()
 # 在线视觉模型 base_url（OpenAI 兼容 /chat/completions）。默认指向 Agnes AI，可被 .env 覆盖成任意网关
 LLM_API_BASE = os.getenv("LLM_API_BASE", "https://apihub.agnes-ai.com/v1").rstrip("/")
 # 在线视觉模型 API Key（如 Agnes 密钥 sk-...）

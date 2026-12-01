@@ -197,9 +197,10 @@ def analyze_clip_frames(
     else:
         ts_list = [mid]
 
-    # 视觉模型提供商分发：默认本地 Ollama；配置为 `llm` 时走在线 OpenAI 兼容视觉模型（如 Agnes）
-    # 在线不可用（未配置 key/模型）时自动回退本地 Ollama，本地也不可用则跳过。
-    eff_provider = (provider or FRAME_ANALYSIS_PROVIDER or "ollama").strip().lower()
+    # 视觉模型提供商分发：默认在线 OpenAI 兼容视觉模型（`llm`）；显式配 `ollama` 才走本地。
+    # 在线不可用（未配置 key/模型）时回退本地 Ollama，本地也不可用（服务没起、或没 pull 模型）则跳过。
+    # 12-01 把兜底档从 ollama 改成 llm：现网 clip-ollama 一个模型都没装，兜底到它＝静默丢画面理解。
+    eff_provider = (provider or FRAME_ANALYSIS_PROVIDER or "llm").strip().lower()
     online_client = None
     if eff_provider in ("llm", "online"):
         # 支持系统设置下发的运行时配置（vision_model/vision_base/vision_key），
