@@ -157,6 +157,21 @@ run_engine_smoke() {
       tail -8 "logs/smoke-hb-$s-$TS.log" >&2
       ;;
   esac
+
+  # 3) 输出档位竖转横护栏（12-01 生产实测：tier=720p 把竖转横刚出的 1280x720
+  #    又压成 720x406）。纯函数、零第三方依赖，任何情况都必须 exit 0——
+  #    它和 1) 一样属于「不改业务逻辑的档位/文案行」，没用例就静默漏。
+  rc=0
+  docker run --rm --entrypoint python3 "$img" \
+    /app/engines/tests/test_output_tier_v2h_guard.py \
+    >"logs/smoke-tier-$s-$TS.log" 2>&1 || rc=$?
+  if [ "$rc" = "0" ]; then
+    log "  ✓ $s 输出档位护栏通过"
+  else
+    PRE_FAIL="$PRE_FAIL $s"
+    log "  ✗ $s 输出档位护栏失败（rc=$rc，logs/smoke-tier-$s-$TS.log）："
+    tail -12 "logs/smoke-tier-$s-$TS.log" >&2
+  fi
 }
 
 for s in "${SVC_LIST[@]}"; do

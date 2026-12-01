@@ -5108,11 +5108,13 @@ def build_output_tier_filter(tier: str, width: int, height: int, fps: str, min_w
     档位语义（仅降档，不升档；等比缩放按宽保持宽高比）：
       - original：不处理（返回空串）
       - auto：源宽>720 或 fps>30 时降到 720P@30，否则原样
-        （竖转横启用时宽度封顶不低于竖转横目标宽 min_width，避免把
-         竖转横刚升档的 1280x720 又压回 720x406 —— 见 ISSUE 竖转横档位）
       - 1080p：宽封顶 1080 / fps 封顶 60（等比缩放）
       - 720p：宽封顶 720 / fps 封顶 30（等比缩放）
       - 480p：宽封顶 480 / fps 封顶 30（等比缩放）
+    竖转横护栏（min_width>0＝本任务开了竖转横，值为 v2h 目标宽）：宽度封顶不低于
+      min_width 的条件是「tier==auto **或** 输入是横屏（width>=height）」。
+      缺这条护栏时，竖转横刚升档的 1280x720 会被 720p 的「宽封顶 720」压成
+      720x406（2026-11-30 生产补投实测）。竖屏输入不受护栏影响，仍以用户档位为准。
     返回要在滤镜链末尾追加的滤镜串；无需降档时返回 ''。
     """
     tier = (tier or OUTPUT_TIER_ORIGINAL).lower()
@@ -5127,8 +5129,20 @@ def build_output_tier_filter(tier: str, width: int, height: int, fps: str, min_w
     if cap is None:
         return ""
     cap_w, cap_fps = cap
-    if tier == OUTPUT_TIER_AUTO and min_width > cap_w:
-        cap_w = min_width  # auto 不得违背竖转横的目标分辨率（显式档位仍以用户选择为准）
+    # 竖转横的目标分辨率不允许被档位吃掉。min_width>0 表示本任务开了竖转横，
+    # 其值就是 v2h 的目标宽（现网实测：`输出档位: 720p -> scale=720:-2
+    # (源 1280x720@30.000fps, 竖转横目标宽 1280)` ⇒ 刚升档的 1280x720 又被压成
+    # 720x406，11-30 生产成品实测）。档位表本身是「按宽封顶」，那是为竖屏素材写的
+    # （竖屏 720p＝宽 720 即标准 9:16），对横屏输入应理解为不违背 v2h 目标。
+    # 因此守卫条件从「仅 auto」扩到「auto 或横屏输入」：
+    #   - auto：沿用既有保护（行为不变）
+    #   - 显式档位 + 横屏（width>=height）+ 开了竖转横：宽度封顶抬到 min_width
+    #   - 显式档位 + 竖屏：仍以用户选择为准（v2h 未生效/未产出横屏时不越权）
+    #   - 未开竖转横（min_width==0）：横屏素材维持旧的按宽等比降档
+    # 副作用（已知并接受）：v2h 横屏成品上 480p/720p/1080p 都不再降分辨率，
+    # 档位只剩 fps 封顶生效——横屏素材的档位语义要整体重做时再单独立项。
+    if min_width > cap_w and (tier == OUTPUT_TIER_AUTO or width >= height):
+        cap_w = min_width
     fps_v = _fps_value(fps)
     need_scale = width > cap_w
     need_fps = fps_v > 0 and fps_v > cap_fps
