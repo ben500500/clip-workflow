@@ -3105,15 +3105,21 @@ def compress_episode_720p_task(self, episode_id: str):
                 await db.execute(_select(Episode).where(Episode.id == episode_id))
             ).scalar_one_or_none()
             if not ep:
-                return None, None, None
-            return ep.source_file_key, ep.source_bucket, ep.status
+                return None, None
+            return ep.source_file_key, ep.status
 
-    source_key, source_bucket, status = run_async(_load_episode())
+    source_key, status = run_async(_load_episode())
     if not source_key:
         return {"ok": False, "error": "episode 或 source_file_key 不存在"}
     if status == "transcoding":
         return {"ok": False, "error": "已在转码中，跳过重复触发"}
-    bucket = source_bucket or settings.MINIO_BUCKET_RAW
+    # 2026-12-01 修正：Episode 模型/生产 episodes 表都没有 source_bucket 列（那列属于
+    # SliceTask 与 WatermarkVideo），原写法 100% 抛 AttributeError，被任务体的异常
+    # 吞进 worker 日志——于是「源分辨率>720p 自动压缩」从未成功过，而上传接口已经
+    # 回了「已排队自动压缩」的提示，表现就是界面上「一集压了、一集没压」。
+    # 剧集源文件的桶是写死的：app/api/upload.py 三处上传一律用 MINIO_BUCKET_RAW，
+    # 压缩产物也回写同桶（compressed/ 前缀）。
+    bucket = settings.MINIO_BUCKET_RAW
 
     async def _set_status(s: str):
         async with async_session_factory() as db:
