@@ -406,9 +406,10 @@ async def upload_multi(
       不存在才新建，避免同名重复项目覆盖原剧集。
 
     秒差检测（音画同步粗检）开关：`second_diff_detect=true` 或环境变量
-    `MULTI_UPLOAD_SECOND_DIFF_DETECT=true` 时开启。开启后对每个视频做音画时长差
-    校验，命中（不同步）不再拦截上传，而是标注该集（av_sync_warning）并在响应
-    warnings 中提示；默认关闭（不检测、不拦截）。
+    `MULTI_UPLOAD_SECOND_DIFF_DETECT`（1201 起默认 **true**）。开启后对每个视频做
+    音画时长差校验，命中（不同步）不拦截逐集上传，而是标注该集（av_sync_warning）
+    并在响应 warnings 中提示；但**合并产物**（merge=true）校验不过会直接 400，
+    因为那条口只产出一集、坏了对用户就是「传成功了却播不下去」。
     """
     if not files:
         raise HTTPException(status_code=400, detail="至少需要上传一个视频")
@@ -464,7 +465,7 @@ async def upload_multi(
     os.makedirs(tmp_dir, exist_ok=True)
     local_paths: List[str] = []
     names: List[str] = []
-    # 秒差检测（音画同步）开关：请求显式 true 或 env 总闸开启时生效；默认关闭。
+    # 秒差检测（音画同步）开关：请求显式 true 或 env 总闸开启时生效；1201 起 env 默认 true。
     sec_diff_on = (
         str(second_diff_detect).strip().lower() in ("1", "true", "yes")
         or settings.MULTI_UPLOAD_SECOND_DIFF_DETECT
@@ -499,11 +500,27 @@ async def upload_multi(
         do_merge = str(merge).strip().lower() in ("1", "true", "yes")
         if do_merge and len(local_paths) > 1:
             merged_path = os.path.join(tmp_dir, f"merged_{uuid.uuid4().hex}.mp4")
-            merged = await _ffmpeg_concat(local_paths, merged_path)
+            merge_notes: List[str] = []
+            merged = await _ffmpeg_concat(local_paths, merged_path, merge_notes)
             if merged:
-                # 合并产物音画校验：仅在秒差检测开启时执行（与逐集检测共用开关）
+                # 段级体检里「真缺画面」的那类**不受 sec_diff_on 开关影响**直接拦：
+                # 1201 玄门奶爸那两条剧集就是被「开关关着」放行的，成品播到 7:22
+                # 画面就不再动了（定格 248.7s ＋ 黑帧 372.8s ＋ 尾段 299.25s 有声无画）。
+                defects = [n for n in merge_notes if "无法自动修复" in n]
+                if defects:
+                    raise HTTPException(
+                        status_code=400,
+                        detail="分段素材画面缺失，合并已拦下：" + "；".join(defects),
+                    )
+                # 已自动重定时的段留痕给用户看（修过什么、修到什么程度）
+                warnings.extend(merge_notes)
+                # 合并产物音画校验：仅在秒差检测开启时执行（与逐集检测共用开关）。
+                # 阈值比逐集那条（0.5s）宽到 MERGE_AV_BLOCK_DIFF：分段自带 1~2s 的画面
+                # 尾巴会累积成这个量级的差，但只是「某段末尾画面多停一下」，属可用成品；
+                # 拦住它只会把能用的片子挡在门外。1201 那两条的差是 299.25s，量级差两个
+                # 数量级，宽阈值照样拦得住。
                 if sec_diff_on:
-                    msync = await _check_av_sync(merged_path)
+                    msync = await _check_av_sync(merged_path, MERGE_AV_BLOCK_DIFF)
                     if not msync["ok"]:
                         raise HTTPException(
                             status_code=400,
@@ -673,7 +690,168 @@ async def _run_ffmpeg(cmd: List[str]) -> bool:
         return False
 
 
-async def _ffmpeg_concat(paths: List[str], out_path: str) -> bool:
+# ── 分段视频轨体检（1201「合并剧集播到 8 分钟就停」复盘后新增）────────────────
+# 那两条剧集的根因不在合并，而在分段素材：**帧声明时长（stts）合计 ≈ 音频总长，
+# PTS 却按 ~1/15000s 步进**——画面一帧没丢，只是被压进极短的时间区间。`-c copy`
+# 拼接不改段内间隔、只按各段声明时长推进偏移，于是把压缩搬成「定格 248.7s ＋
+# 黑帧 372.8s ＋ 尾段 299.25s 有声无画」。`_check_av_sync` 只看音视频**总时长**，
+# 对成品能报 diff=-299.249，但拦不住也说不清是哪一段、更修不了。
+MERGE_PTS_HOLE_WARN = 3.0       # 段内视频 PTS 空洞 ≥3s 且非压缩所致 → 真缺画面
+MERGE_STTS_RATIO_RETIME = 1.2   # Σ帧声明时长 / PTS 跨度 ≥1.2 → 时间戳被压缩，可重定时
+MERGE_RETIME_SPEED_TOL = 0.11   # 重定时后画面速度偏差超过 ±11% 就在提示里写明
+MERGE_AV_BLOCK_DIFF = 3.0       # 合并产物音视频总时长差 ≥3s 才拦（逐集标注仍用 0.5s）
+# 压缩的第二判据：帧数 / PTS 跨度。真机短剧素材最高也就 60fps，超出一个量级只能是
+# 时间戳被压过（1201 那条实测 ~15000fps）。**必须有这条**：ffmpeg 重定时出来的坏片，
+# packet 的 duration_time 常常是 N/A（合成用例实测），只靠 Σstts 会整段失明——
+# 失明后还会被「视频轨短于音频」那格误判成不可修复，把本能救的素材挡在门外。
+MERGE_COMPRESS_FPS = 100.0
+
+
+async def _probe_video_track(file_path: str) -> dict:
+    """逐包体检一段视频的**时间戳结构**，返回 frames/pts_span/stts_sum/max_gap/audio_dur。
+
+    为什么不能只看 `stream=duration`：那种口径下「画面被压成 1/6 时长」和「画面真的丢了
+    5/6」长得一模一样（都是视频总时长 ≪ 音频总时长），但只有前者能自动修。要分开就必须
+    把每帧的声明时长加起来跟 PTS 跨度对比。
+
+    ⚠️ packet 是**解码序**，B 帧会让相邻 PTS 差出现负值（实测一段里 -0.033/-0.067s 各
+    3000+ 次）。所以空洞一律先排序再算相邻差——直接按解码序相邻差会把 B 帧重排误判成断流。
+    """
+    empty = {"ok": False, "frames": 0, "pts_span": 0.0, "stts_sum": 0.0,
+             "max_gap": 0.0, "audio_dur": None}
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "ffprobe", "-v", "error", "-select_streams", "v:0",
+            "-show_entries", "packet=pts_time,duration_time", "-of", "csv=p=0", file_path,
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+        )
+        out, _ = await proc.communicate()
+        if proc.returncode != 0:
+            return empty
+        pts: List[float] = []
+        stts_sum = 0.0
+        for line in out.decode(errors="replace").splitlines():
+            cols = line.split(",")
+            try:
+                p = float(cols[0])
+            except (ValueError, IndexError):
+                continue
+            pts.append(p)
+            try:
+                stts_sum += float(cols[1])
+            except (ValueError, IndexError):
+                pass
+        if not pts:
+            return empty
+        pts.sort()
+        max_gap = max((b - a for a, b in zip(pts, pts[1:])), default=0.0)
+
+        proc2 = await asyncio.create_subprocess_exec(
+            "ffprobe", "-v", "error", "-select_streams", "a:0",
+            "-show_entries", "stream=duration", "-of", "csv=p=0", file_path,
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+        )
+        out2, _ = await proc2.communicate()
+        audio_dur = None
+        for tok in out2.decode(errors="replace").replace(",", "\n").splitlines():
+            try:
+                audio_dur = float(tok)
+                break
+            except ValueError:
+                continue
+        return {"ok": True, "frames": len(pts),
+                "pts_span": round(pts[-1] - pts[0], 3),
+                "stts_sum": round(stts_sum, 3),
+                "max_gap": round(max_gap, 3),
+                "audio_dur": audio_dur}
+    except Exception as e:
+        logger.error("分段时间戳体检异常(%s): %s", file_path, e)
+        return empty
+
+
+def _merge_part_verdict(idx: int, prof: dict) -> tuple:
+    """判一段该怎么处理 → (状态, 给人看的说明, 重定时帧率)。
+
+    - `ok`     时间戳结构正常，或探不出可信依据（**探不出就别乱动**，交给总时长校验）；
+    - `retime` 画面被压进极短区间（Σ帧声明时长 ≫ PTS 跨度，或帧数/跨度远超真实帧率）
+               → 按音频时长均匀铺回；
+    - `broken` 画面真的少了（段内 ≥3s 空洞，或视频轨覆盖长度短于音频 ≥3s）→ 不可自动修复。
+
+    两类 `broken` 分开说，因为给用户的处置话术不同：空洞是「中间缺一段」，
+    短于音频是「尾段播完画面就没了、只剩声音」——1201 那条剧集两个毛病都有
+    （中间定格 ＋ 尾段有声无画 299.25s），只查 `max_gap` 会漏掉后者，因为
+    「视频轨提前结束」在排序后的 PTS 序列里**不构成空洞**。
+
+    压缩判据走 `or` 而非只有 Σstts：坏素材的 packet `duration_time` 常常是 N/A
+    （合成用例实测），那种情况下 stts 合计为 0，只有「帧数 ÷ PTS 跨度」能看出问题。
+    覆盖长度取 `max(stts, span)` 也是同一个原因——探不到 stts 时得用跨度兜底。
+    """
+    if not prof.get("ok") or prof.get("frames", 0) < 2:
+        return "ok", "", 0.0
+    audio_dur = prof.get("audio_dur")
+    if not audio_dur or audio_dur <= 0:
+        return "ok", "", 0.0   # 无声段没有对齐基准，不擅自改时间轴
+    frames = prof["frames"]
+    span = prof["pts_span"] or 0.0
+    stts = prof["stts_sum"] or 0.0
+    if span > 0:
+        stts_ratio = (stts / span) if stts > 0 else 0.0
+        fps_implied = frames / span
+    else:
+        stts_ratio = fps_implied = float("inf")
+    if stts_ratio >= MERGE_STTS_RATIO_RETIME or fps_implied >= MERGE_COMPRESS_FPS:
+        rate = frames / audio_dur
+        caveat = ""
+        if stts > 0:
+            factor = stts / audio_dur
+            if not (1 - MERGE_RETIME_SPEED_TOL <= factor <= 1 + MERGE_RETIME_SPEED_TOL):
+                caveat = (f"；帧声明时长合计 {stts:.1f}s 与音频差 {round((factor - 1) * 100)}%，"
+                          "重定时后画面速度可能仍有偏差")
+        else:
+            # 帧声明时长整段是 N/A（ffmpeg 重定时出来的坏片就是这样）→ 没有独立口径
+            # 核验铺回去的快慢，只能提示人工看一眼，别硬编一个 -100% 吓人。
+            caveat = "；该段帧声明时长缺失，重定时后建议目检画面快慢"
+        return "retime", (
+            f"第{idx + 1}段视频时间戳被压缩（{frames} 帧只铺了 {span:.3f}s ≈ "
+            f"{fps_implied:.0f}fps，音频 {audio_dur:.1f}s）→ 已按 {rate:.2f}fps 重定时对齐{caveat}"
+        ), rate
+    if prof["max_gap"] >= MERGE_PTS_HOLE_WARN:
+        return "broken", (
+            f"第{idx + 1}段画面中间缺 {prof['max_gap']:.1f}s"
+            f"（帧声明时长合计 {stts:.1f}s ≈ PTS 跨度 {span:.1f}s，不是时间戳压缩）"
+            "→ 无法自动修复，需重新导出该段"
+        ), 0.0
+    short = audio_dur - max(stts, span)
+    if short >= MERGE_PTS_HOLE_WARN:
+        return "broken", (
+            f"第{idx + 1}段视频轨比自己的音频短 {short:.1f}s"
+            f"（画面覆盖 {max(stts, span):.1f}s / 音频 {audio_dur:.1f}s，帧率 {frames / span if span else 0:.1f}fps 正常）"
+            "→ 播到这段末尾画面会停住只剩声音，无法自动修复，需重新导出该段"
+        ), 0.0
+    return "ok", "", 0.0
+
+
+async def _retime_video(src: str, dst: str, rate: float) -> bool:
+    """把视频轨按帧序号均匀铺满 src 自己的音频时长（重编码视频，音轨无损拷贝）。
+
+    这是唯一能救「画面被压成 1/6 时长」的做法：帧本身没坏，只是被塞进了错误的区间。
+    代价是这一段必须重编码。容器实测（clip-backend 镜像，1080×1918 / veryfast / crf 20）
+    **7.7× 实时**：60s 段花 7.8 秒、帧数 1500 → 1500 一帧不丢；换算到 1201 那种
+    560s 的分段 ≈ **72 秒**。所以只在体检判成 `retime` 时才走，正常分段仍旧走秒级
+    `-c copy`（同批健康段实测 0.5s）。
+    """
+    return await _run_ffmpeg([
+        "ffmpeg", "-y", "-i", src,
+        "-filter_complex", f"[0:v]setpts=N/{rate:.6f}/TB[v]",
+        "-map", "[v]", "-map", "0:a?",
+        "-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
+        "-pix_fmt", "yuv420p", "-r", f"{rate:.6f}", "-fps_mode", "cfr",
+        "-avoid_negative_ts", "make_zero",
+        "-c:a", "copy", "-movflags", "+faststart", dst,
+    ])
+
+
+async def _ffmpeg_concat(paths: List[str], out_path: str, notes: List[str] = None) -> bool:
     """用 ffmpeg 把多个视频顺序拼接为一个（优先不转码，参数不一致时回退重编码）。
 
     ⛔ **仅限「多文件合并上传」这一条口（upload.py:498），禁止新增调用方。**
@@ -691,18 +869,32 @@ async def _ffmpeg_concat(paths: List[str], out_path: str) -> bool:
     AAC 音频解码损坏。因此先对每个输入做**无损**时间戳归一化重封装
     （-avoid_negative_ts make_zero -fflags +genpts，不改编码只重打包），消除
     DTS 不连续后再 concat copy；仍失败（编码/分辨率/帧率不一致）再回退重编码拼接。
+
+    1201 追加：归一化之前先给每段做时间戳结构体检（`_probe_video_track`）。
+    帧声明时长合计 ≫ PTS 跨度的段＝画面被压缩，走 `_retime_video` 按音频时长铺回；
+    真缺画面的段（`broken`）不改、只把说明塞进 `notes` 交调用方拦下——
+    静默拼出一部「8 分钟后不动」的剧集比报个错糟得多。守卫用例见
+    `tests/unit/test_merge_segment_timeline_repair.py`。
     """
     work_dir = None
     try:
         work_dir = tempfile.mkdtemp(prefix="concat_")
-        # 1) 无损归一化：仅重封装，不改编码，消除各段时间戳不连续
+        # 1) 逐段体检 + 归一化：正常段仅重封装（-c copy，秒级）；时间戳被压缩的段
+        #    先按自己的音频时长重定时（必须重编码），否则 -c copy 会把压缩原样搬成
+        #    成品里的定格/黑屏/尾段有声无画（1201 玄门奶爸那两条就是这么坏的）。
         norm_paths: List[str] = []
         for i, p in enumerate(paths):
             np = os.path.join(work_dir, f"norm_{i}.mp4")
-            ok = await _run_ffmpeg([
-                "ffmpeg", "-y", "-i", p, "-c", "copy",
-                "-avoid_negative_ts", "make_zero", "-fflags", "+genpts", np,
-            ])
+            state, note, rate = _merge_part_verdict(i, await _probe_video_track(p))
+            if notes is not None and note:
+                notes.append(note)
+            if state == "retime":
+                ok = await _retime_video(p, np, rate)
+            else:
+                ok = await _run_ffmpeg([
+                    "ffmpeg", "-y", "-i", p, "-c", "copy",
+                    "-avoid_negative_ts", "make_zero", "-fflags", "+genpts", np,
+                ])
             if not ok or not os.path.isfile(np) or os.path.getsize(np) == 0:
                 return False
             norm_paths.append(np)

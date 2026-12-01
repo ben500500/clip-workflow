@@ -146,7 +146,9 @@ const ProjectDetail: React.FC = () => {
   const [multiMerge, setMultiMerge] = useState(true);
   const [multiTitle, setMultiTitle] = useState('');
   const [multiUploading, setMultiUploading] = useState(false);
-  // 多视频上传「秒差检测」（音画同步）开关：默认关闭
+  // 多视频上传「秒差检测」（音画同步）开关：默认勾选。
+  // ⚠️ 1201 起后端 MULTI_UPLOAD_SECOND_DIFF_DETECT 总闸默认 true，是**或**关系——
+  // 取消勾选只是不发 true，总闸仍会让检测生效；真正要关得改后端 env。
   const [multiSecondDiff, setMultiSecondDiff] = useState(true);
 
   // ── 剧集多选 + 批量一键切片 ──
