@@ -130,6 +130,7 @@ from app.models.asset import (
     STAGE_STATES,
     STAGE_SUCCESS,
     AssetBatch,
+    AssetCard,
     AssetCategory,
     AssetElementGuess,
     AssetFrame,
@@ -742,6 +743,12 @@ async def _write_audit(
 _CROSS_MARKER = "替他人批次花钱"
 # A′：归属跨人（投别人过审的候选）的固定点名短语，前端 withCrossOwnerConfirm 靠它识别
 _CROSS_OWNER_MARKER = "替他人过审候选投产"
+# 批 U（2026-11-25）：极简屏「投豆包」被取号拦住时，502 话术带这个固定短语＋缺口数
+# （形如 `【需要手工贴号:2】`）。
+# 前端 SimpleLibrary 靠它识别「这是号没凑齐、不是别的事」，并照缺口数摆出「我自己贴号」
+# 输入框——旧写法只 toast 一句原文，一线在本地（没装配号命令）就是死路：既不知道能贴号，
+# 也不知道要贴几个。与 _CROSS_OWNER_MARKER 同一套做法（话术里埋标记，不让前端猜错误文案）。
+_HOOK_TAKE_MARKER = "【需要手工贴号"
 
 
 async def _user_names(db: AsyncSession, uids: set) -> Dict[str, str]:
@@ -1821,6 +1828,8 @@ async def import_copy_summaries(
     # idle_in_transaction_session_timeout=60s 会把"事务开着等外部调用"的连接直接掐掉
     # （11-03 预览栈真链路就是这么整口 500 丢候选的）。文案先落库，号随后一枪补上——
     # 预取是便利不是前置条件，取不到号也不该把这批稿回滚掉。
+    # 批 X 写入面打通：贴文案导入的候选同步镜像成脚本行（失败不阻断，见 helper docstring）
+    await _mirror_scripts_for_summaries(db, summary_rows, operator=current_user)
     await db.commit()
     park = await _auto_park_hook_codes(db, summary_rows, operator=current_user, source="import_copy")
     await db.commit()
@@ -2280,6 +2289,8 @@ async def import_paired_batch(
     # 而异步会话在非 greenlet 上下文里懒加载直接抛 MissingGreenlet（既有序列化都遵循这个次序）
     batch_payload = [_serialize_batch(b) for b in kept]
 
+    # 批 X 写入面打通：配对导入的钩子文案槽同步镜像成脚本行
+    await _mirror_scripts_for_summaries(db, park_rows, operator=current_user)
     await db.commit()
 
     # 11-09 批 O：真入库了才自动预取编号——放在 `if not created` 那道回滚闸门与首次 commit
@@ -2915,48 +2926,48 @@ async def _upload_into_batch(
     # 改成走 `_tier_or_400`：没配就取默认档，配了个非白名单档位则**当场 400 说清楚**，
     # 不拿脏档位去算钱（与链接导入 `:495` 同一个口径）。
     tier = _tier_or_400(batch.prompt_max_duration)
-    # 图片上限独立于视频（`upload_max_bytes()` 是视频那套），先按 MB 折成字节
-    image_max_bytes = max(1, int(settings.ASSET_IMAGE_MAX_SIZE_MB)) * 1024 * 1024
     sem = asyncio.Semaphore(_UPLOAD_CONCURRENCY)
     tmp_dir = os.path.join(tempfile.gettempdir(), f"asset_upload_{uuid.uuid4().hex}")
     os.makedirs(tmp_dir, exist_ok=True)
     try:
+        # 11-25 批 W：导入口只收视频。图片不再当素材入库（11-25 用户口径「这个图片不要入库」），
+        # 拖进来的图不做任何 I/O，直接给一条**指路**条目——唯一的图片入口是「角色卡」库
+        # （POST /assets/cards：投产弹窗挑卡处、完整模式顶栏「角色卡」抽屉都走它）。
+        video_files: List[UploadFile] = []
+        redirected: List[dict] = []
+        for f in files:
+            if svc.is_image_file_name(f.filename):
+                redirected.append({
+                    "file_name": (f.filename or "").strip() or "未命名图片",
+                    "error": "图片不入素材库（11-25 起）：它会被当角色卡收进「角色卡」库"
+                             "——去投产弹窗的挑卡处，或完整模式顶栏的「角色卡」抽屉上传",
+                })
+            else:
+                video_files.append(f)
         results = await asyncio.gather(*[
-            (
-                _ingest_one_image_file(
-                    f, tmp_dir=tmp_dir, batch_code=batch.code,
-                    max_bytes=image_max_bytes, sem=sem,
-                )
-                # 按扩展名分流**只在这里用一次**：入库之后所有环节看 media_kind 这一列
-                if svc.is_image_file_name(f.filename)
-                else _ingest_one_video_file(
-                    f, tmp_dir=tmp_dir, batch_code=batch.code, max_bytes=max_bytes, sem=sem
-                )
+            _ingest_one_video_file(
+                f, tmp_dir=tmp_dir, batch_code=batch.code, max_bytes=max_bytes, sem=sem
             )
-            for f in files
+            for f in video_files
         ])
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
     created: List[AssetItem] = []
-    failed: List[dict] = []
-    image_notes: List[dict] = []
+    failed: List[dict] = redirected.copy()
     for res in results:
         if not res["ok"]:
             failed.append({"file_name": res["file_name"], "error": res["error"]})
             continue
-        is_image = res.get("media_kind") == MEDIA_IMAGE
         asset = AssetItem(
             code=gen_asset_code(),
             batch_id=batch.id,
             source_kind=SOURCE_FILE,
-            # 11-05 批 G：链接口只产 video，文件口两种都有。这一列是后面四环闸门的**唯一判据**
-            media_kind=MEDIA_IMAGE if is_image else MEDIA_VIDEO,
             file_name=res["file_name"][:255],
             file_key=res["file_key"],
             bucket=settings.MINIO_BUCKET_RAW,
             file_size=res["size"],
-            duration=res.get("duration"),      # A4-4：上传时就回写，列表「时长」列不再空转（图没有时长）
+            duration=res.get("duration"),      # A4-4：上传时就回写，列表「时长」列不再空转
             title=res["file_name"],
             project_id=project_uuid,
             # 11-04 拍板①：文件导入同样吃"整批默认原型"（留空＝未分类，日后逐条点）
@@ -2964,36 +2975,14 @@ async def _upload_into_batch(
             stage_import=STAGE_SUCCESS,
             created_by=current_user.id,
         )
-        # 画幅：视频和图片一律入库时就量（11-09 起横屏原片要在界面标出来，
-        # 而 resolution 只有这一刻免费拿得到——链接素材是下载后回写，文件素材此前只给图写，
-        # 视频行一直空着，列表与投产口只能显示「画幅未知」。
+        # 画幅：视频入库时就量（11-09 起横屏原片要在界面标出来，而 resolution 只有这一刻
+        # 免费拿得到——链接素材是下载后回写，此前视频行一直空着，列表只能显示「画幅未知」。
         asset.resolution = (
             f"{res['width']}x{res['height']}" if res.get("width") and res.get("height") else None
         )
-        if is_image:
-            # 图片四阶段一律 skipped（拍板③：图是**生产输入**，不参与反推/文案/投产/拼接）。
-            # 不显式写 skipped 的话它们会停在 pending —— 于是既在「待反推」计数里碍事，
-            # 又会被 `_batch_queue_assets` 的 `stage in (pending, skipped)` 捞进反推队列＝白扣钱。
-            asset.stage_prompt = STAGE_SKIPPED
-            asset.stage_summary = STAGE_SKIPPED
-            asset.stage_produce = STAGE_SKIPPED
-            asset.stage_compose = STAGE_SKIPPED
-            # 抽帧对图没有意义（原图本身就是封面），直接把 file_key 当封面
-            asset.cover_image_key = res["file_key"]
-        # 派生态必须带 media_kind：不带的话图会一路落到 `waiting_prompt`（"待反推"），
-        # 列表里每张角色卡都变成"卡着没人管"，而正确动作恰恰是**别提交**（批 G 立这一支的原因）
-        asset.status = svc.derive_status(
-            {"import": STAGE_SUCCESS}, media_kind=asset.media_kind
-        )
+        asset.status = svc.derive_status({"import": STAGE_SUCCESS})
         db.add(asset)
         created.append(asset)
-        if is_image and res.get("notes"):
-            image_notes.append({
-                "file_name": res["file_name"],
-                "resolution": asset.resolution,
-                "ratio": (res.get("aspect") or {}).get("ratio"),
-                "notes": res["notes"],
-            })
 
     if not created:
         # 一个都没成功：本次新建的批次回滚不留孤儿行；往已有批次追加（batch_id / retry）
@@ -3007,7 +2996,6 @@ async def _upload_into_batch(
             "failed": failed,
             "failed_files": [x["file_name"] for x in failed],
             "budget": None,
-            "image_notes": [],
             "message": (
                 f"上传失败 {len(failed)} 个，没有成功入库的文件"
                 + ("（批次未创建，修正后可直接重投）" if batch_is_new
@@ -3021,8 +3009,7 @@ async def _upload_into_batch(
     # asset_ids，抽帧台账带着它去 `uuid.UUID("None")` 当场炸（11-05 加这一行时就踩在
     # flush 前面，批 F 的抽帧用例直接红了）。
     await db.flush()
-    image_count = sum(1 for a in created if a.media_kind == MEDIA_IMAGE)
-    video_ids = [str(a.id) for a in created if a.media_kind == MEDIA_VIDEO]
+    video_ids = [str(a.id) for a in created]
     # 图不计费（拍板③）：`count` 里混进图片，预估会把"永远不需要反推"的张数也算成钱，
     # 一线看到的"超单批预算"是假警报，而假警报喊多了人就真不看闸门了。
     billable_videos = await _batch_video_count(db, batch.id)
@@ -3041,8 +3028,6 @@ async def _upload_into_batch(
             "failed": len(failed),
             "tier": tier,
             "item_count": batch.item_count,
-            # 批 G：留痕分媒体类型，对账时能说清"这批的钱是按几条视频估的"
-            "images": image_count,
             "billable_videos": billable_videos,
             "concurrency": _UPLOAD_CONCURRENCY,
             "cost_estimate": batch.cost_estimate,
@@ -3065,7 +3050,7 @@ async def _upload_into_batch(
         if video_ids
         else {
             "queued": False,
-            "note": "这批只进图片，不抽帧（原图就是封面）",
+            "note": "这次没有成功入库的视频，没排抽帧（图片从 11-25 起走「角色卡」库，不抽帧）",
         }
     )
 
@@ -3077,17 +3062,13 @@ async def _upload_into_batch(
         "failed_files": [x["file_name"] for x in failed],
         "budget": budget,
         "frames": frames,
-        # 尺寸提醒原样回传（超限**不拒收**，但必须让人看见）：前端在上传结果里逐张列
-        "image_notes": image_notes,
         "message": (
             f"上传入库 {len(created)} 个"
-            + (f"（其中图片 {image_count} 张：只作生产输入，不反推、不出文案、不计费）"
-               if image_count else "")
+            + (f"，另有 {len(redirected)} 张图片按新口径要去「角色卡」库（明细在 failed 里，带指路）"
+               if redirected else "")
             + (f"，失败 {len(failed)} 个（带 batch_id 走 /assets/upload/retry 只补投这几个）" if failed else "")
             + (f"；{'抽帧已排后台，卡片稍后出图' if frames['queued'] else '卡片图这次没排上'}"
                if video_ids else "")
-            + (f"；有 {len(image_notes)} 张图尺寸/画幅要留意，明细在 image_notes"
-               if image_notes else "")
             + (
                 f"；这批 {billable_videos} 条视频若全按 {tier}s 档反推预估 {budget['cost_estimate']} 元，"
                 f"超单批上限 {budget['cap']} 元，反推时需管理员放批或拆批"
@@ -3099,7 +3080,7 @@ async def _upload_into_batch(
 
 @router.post("/assets/upload/batch", status_code=201)
 async def upload_files_batch(
-    files: List[UploadFile] = File(..., description="视频或图片文件（可多个，按扩展名自动分流）"),
+    files: List[UploadFile] = File(..., description="视频文件（可多个）；图片不入素材库，走「角色卡」库（POST /assets/cards）"),
     name: Optional[str] = Form(None, description="批次名"),
     project_id: Optional[str] = Form(None, description="归属项目（可选）"),
     max_duration: Optional[int] = Form(None, description="本批反推计时上限档位（秒）"),
@@ -3108,12 +3089,11 @@ async def upload_files_batch(
     current_user: User = Depends(require_roles(*_PROD_ROLES)),
     db: AsyncSession = Depends(get_db),
 ):
-    """视频/图片文件批量上传 → 落自有 MinIO（raw-footage 的 asset/ 前缀）。
+    """视频文件批量上传 → 落自有 MinIO（raw-footage 的 asset/ 前缀）。
 
-    11-05 批 G：同一口收图片（拍板③——图片是**真收进素材库的生产输入**，不是附件）。
-    按扩展名自动分流：`.jpg/.jpeg/.png/.webp` 走 `_ingest_one_image_file`（独立白名单与
-    尺寸上限），其余仍走视频那条。图片入库即 `media_kind=image`、四阶段 `skipped`、
-    不计费、不抽帧（原图就是封面）、`status=image_ready`。
+    11-25 批 W：**图片不再进素材库**（11-25 用户口径「这个图片不要入库」）——拖进来的
+    图不落库，failed[] 里给一条带指路的条目（「角色卡」库收图片，POST /assets/cards）。
+    图片独立上传口带逐张尺寸提醒（超限不拒收但必须让人看见），与素材导入彻底分开。
 
     为什么自有桶而不是智令 temp 桶：doc/125 的 S3 临时对象 6 小时后自删，
     素材库要的是「资产」不是「中转」；反推时再把对象取回走 doc/125 上传（见 analyze）。
@@ -3214,6 +3194,251 @@ async def retry_upload_files(
         db, batch, files, project_uuid=None, current_user=current_user,
         action="asset.upload_retry", batch_is_new=False, category_uuid=category_uuid,
     )
+
+# ──────────────────────────────────────────────
+# 角色卡库（11-25 批 W：图片不再当素材入库，11-25 用户口径「这个图片不要入库」）
+# ──────────────────────────────────────────────
+
+class CardUpdateRequest(BaseModel):
+    name: Optional[str] = Field(None, description="卡名（显示用，不传＝不改）")
+    note: Optional[str] = Field(None, description="备注（≤500 字，传空串＝清空）")
+
+
+_CARD_URL_TTL_SECONDS = 3600
+
+
+def _card_name_from_file(file_name: Optional[str]) -> str:
+    stem = (file_name or "").strip()
+    if "." in stem:
+        stem = stem.rsplit(".", 1)[0]
+    return stem[:255] or "角色卡"
+
+
+def _serialize_card(a: AssetCard, *, preview_url: Optional[str] = None) -> dict:
+    fields = _card_ratio_fields(a.resolution)
+    return {
+        "id": str(a.id),
+        "code": a.code,
+        "name": a.name,
+        "file_name": a.file_name,
+        "file_key": a.file_key,   # 与 /assets items 序列化同一暴露面（payload 里本来就带）
+        "file_size": a.file_size,
+        "resolution": a.resolution,
+        "aspect": {
+            "width": fields["width"], "height": fields["height"],
+            "ratio": fields["ratio"], "orientation": fields["orientation"],
+        },
+        "note": a.note,
+        "owner_id": str(a.owner_id) if a.owner_id else None,
+        "preview_url": preview_url,
+        "created_at": utc_iso(a.created_at),
+    }
+
+
+async def _get_card_or_404(db: AsyncSession, card_id: str) -> AssetCard:
+    try:
+        cid = _as_uuid(card_id, "card_id")
+    except HTTPException:
+        raise HTTPException(status_code=404, detail="角色卡不存在（id 不对）")
+    row = (await db.execute(select(AssetCard).where(AssetCard.id == cid))).scalars().first()
+    if row is None:
+        raise HTTPException(status_code=404, detail="角色卡不存在（可能已被删除）")
+    return row
+
+
+def _assert_card_owner(a: AssetCard, current_user: User) -> None:
+    """改/删只认卡主或 admin——卡是投产生产输入，别人动你的卡＝偷换你的画中人。"""
+    is_admin = current_user.role == UserRole.admin.value
+    if a.owner_id and str(a.owner_id) == str(current_user.id):
+        return
+    if a.owner_id is None:
+        return  # 迁移带来的无主卡＝公共历史，谁都能管（与无主过审行同口径）
+    if not is_admin:
+        raise HTTPException(status_code=403, detail="这张卡不是你传的：改/删只认卡主或管理员")
+
+
+@router.get("/assets/cards")
+async def list_cards(
+    q: Optional[str] = None,
+    page: int = 1,
+    page_size: int = 100,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """角色卡库列表（读全员可见）。preview_url 当场逐张签名（不带 attachment），
+    1 小时过期——挑卡器/抽屉直接用它当缩略图，不用再打一次帧接口。"""
+    page = max(1, page)
+    page_size = min(max(1, page_size), 300)
+    conds = []
+    kw = (q or "").strip()
+    if kw:
+        like = f"%{kw}%"
+        conds.append(or_(AssetCard.name.ilike(like), AssetCard.file_name.ilike(like), AssetCard.code.ilike(like)))
+    total = (
+        await db.execute(select(func.count()).select_from(AssetCard).where(*conds))
+    ).scalar_one()
+    rows = list(
+        (
+            await db.execute(
+                select(AssetCard)
+                .where(*conds)
+                .order_by(AssetCard.created_at.desc())
+                .offset((page - 1) * page_size)
+                .limit(page_size)
+            )
+        ).scalars().all()
+    )
+    items = []
+    for a in rows:
+        url = None
+        if a.file_key:
+            try:
+                url = await get_presigned_url(
+                    a.bucket or settings.MINIO_BUCKET_RAW, a.file_key,
+                    expires_seconds=_CARD_URL_TTL_SECONDS,
+                )
+            except Exception:  # noqa: BLE001 — 签名失败只影响看图，不影响选卡
+                url = None
+        items.append(_serialize_card(a, preview_url=url))
+    return {"items": items, "total": total, "page": page, "page_size": page_size}
+
+
+@router.post("/assets/cards", status_code=201)
+async def upload_cards(
+    files: List[UploadFile] = File(..., description="图片文件（.jpg/.jpeg/.png/.webp），可多张"),
+    current_user: User = Depends(require_roles(*_PROD_ROLES)),
+    db: AsyncSession = Depends(get_db),
+):
+    """上传角色卡（11-25 批 W 起**唯一**的图片入库口）。
+
+    复用 `_ingest_one_image_file`（独立白名单/上限/量尺寸/传桶），但落 `asset_cards`
+    而不是素材表：卡不占批次、不走五环、不计费、不抽帧。画幅提醒（横版卡会出横屏）
+    照旧逐张回 `image_notes`，传完当场说。
+    """
+    if not files:
+        raise HTTPException(status_code=400, detail="请选择要上传的图片")
+    max_bytes = max(1, int(settings.ASSET_IMAGE_MAX_SIZE_MB)) * 1024 * 1024
+    sem = asyncio.Semaphore(_UPLOAD_CONCURRENCY)
+    tmp_dir = os.path.join(tempfile.gettempdir(), f"card_upload_{uuid.uuid4().hex}")
+    os.makedirs(tmp_dir, exist_ok=True)
+    prefix = f"cards-{datetime.utcnow():%Y%m%d}"
+    try:
+        results = await asyncio.gather(*[
+            _ingest_one_image_file(
+                f, tmp_dir=tmp_dir, batch_code=prefix, max_bytes=max_bytes, sem=sem
+            )
+            for f in files
+        ])
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    created: List[AssetCard] = []
+    failed: List[dict] = []
+    image_notes: List[dict] = []
+    for res in results:
+        if not res["ok"]:
+            failed.append({"file_name": res["file_name"], "error": res["error"]})
+            continue
+        card = AssetCard(
+            code=gen_asset_code(),
+            owner_id=current_user.id,
+            name=_card_name_from_file(res["file_name"]),
+            file_name=res["file_name"][:255],
+            file_key=res["file_key"],
+            bucket=settings.MINIO_BUCKET_RAW,
+            file_size=res["size"],
+            resolution=(
+                f"{res['width']}x{res['height']}" if res.get("width") and res.get("height") else None
+            ),
+        )
+        db.add(card)
+        created.append(card)
+        if res.get("notes"):
+            image_notes.append({
+                "file_name": res["file_name"],
+                "resolution": card.resolution,
+                "ratio": (res.get("aspect") or {}).get("ratio"),
+                "notes": res["notes"],
+            })
+    if created:
+        # ⚠️ flush 后 id 才赋值（uuid4 是 INSERT 时给），序列化/审计都要用真 id
+        await db.flush()
+        await _write_audit(
+            db,
+            action="asset.card.upload",
+            operator=current_user,
+            target_type="asset_card",
+            target_id=None,
+            after={"created": len(created), "failed": len(failed),
+                   "codes": [c.code for c in created]},
+        )
+        await db.commit()
+    return {
+        "items": [_serialize_card(c) for c in created],
+        "failed": failed,
+        "image_notes": image_notes,
+        "message": (
+            f"已入角色卡库 {len(created)} 张"
+            + (f"，失败 {len(failed)} 张" if failed else "")
+            + (f"；{len(image_notes)} 张尺寸/画幅要留意（明细在 image_notes）" if image_notes else "")
+        ),
+    }
+
+
+@router.patch("/assets/cards/{card_id}")
+async def update_card(
+    card_id: str,
+    data: CardUpdateRequest,
+    current_user: User = Depends(require_roles(*_PROD_ROLES)),
+    db: AsyncSession = Depends(get_db),
+):
+    """改卡名/备注（只认卡主或 admin）。名字只影响显示，投板 payload 里带的是 key。"""
+    a = await _get_card_or_404(db, card_id)
+    _assert_card_owner(a, current_user)
+    before = {"name": a.name, "note": a.note}
+    if data.name is not None:
+        nm = data.name.strip()[:255]
+        if not nm:
+            raise HTTPException(status_code=400, detail="卡名不能是空的")
+        a.name = nm
+    if data.note is not None:
+        a.note = data.note.strip()[:500] or None
+    await _write_audit(
+        db, action="asset.card.update", operator=current_user,
+        target_type="asset_card", target_id=a.id, before=before,
+        after={"name": a.name, "note": a.note},
+    )
+    await db.commit()
+    return _serialize_card(a)
+
+
+@router.delete("/assets/cards/{card_id}")
+async def delete_card(
+    card_id: str,
+    current_user: User = Depends(require_roles(*_PROD_ROLES)),
+    db: AsyncSession = Depends(get_db),
+):
+    """删卡（只认卡主或 admin）。**还有生产单挂着就拒删**——删了它，那些单的投板
+    payload 会静默变成"没有画中人"，烧的是真号池；想换卡先去生产单上换。"""
+    a = await _get_card_or_404(db, card_id)
+    _assert_card_owner(a, current_user)
+    # card_asset_ids 是 JSON 数组，量级是"生产单总数"，删卡是偶发操作——拉一列在
+    # Python 里数比上 JSONB 运算符省事且跨方言一致（测试库是 sqlite）
+    arrs = (await db.execute(select(AssetProduction.card_asset_ids))).scalars().all()
+    held = sum(1 for arr in arrs if arr and str(a.id) in [str(x) for x in arr])
+    if held:
+        raise HTTPException(
+            status_code=400,
+            detail=f"这张卡还挂着 {held} 张生产单，删了它们投出去就是没卡的片。等单出完或先换卡",
+        )
+    await _write_audit(
+        db, action="asset.card.delete", operator=current_user,
+        target_type="asset_card", target_id=a.id,
+        before={"code": a.code, "name": a.name, "file_key": a.file_key},
+    )
+    await db.delete(a)
+    await db.commit()
+    return {"ok": True, "code": a.code}
 
 
 # ──────────────────────────────────────────────
@@ -5239,6 +5464,7 @@ async def generate_summaries(
     # 调用在提交后——外部模型调用前事务必须干净（idle_in_transaction 60s 掐连接）。
     web_jobs: List[dict] = []
     new_copy_rows: List[AssetSummary] = []  # 11-09 批 O：整批新出的候选，出料后一次性自动预取号
+    all_generated: List[AssetSummary] = []  # 批 X：本批全部新候选（含非推荐条），收尾统一镜像成脚本行
     for asset, script in targets:
         aid = str(asset.id)
         # 批 G：图片没有详规、也不该有 —— 出文案要读 doc/120 的脚本，喂一张 jpg 进去
@@ -5424,7 +5650,10 @@ async def generate_summaries(
             # 审核时真挑了非推荐那条，开单屏照旧手工填或点「代取」，跟批 N 之前一样。
             new_copy_rows.append(next((s for s in created_rows if s.is_recommended), created_rows[0]))
             web_jobs.append({"asset": asset, "script": script, "summaries": created_rows})
+            all_generated.extend(created_rows)
 
+    # 批 X 写入面打通：出文案的每条候选同步镜像成脚本行（一份文案两处都有）
+    await _mirror_scripts_for_summaries(db, all_generated, operator=current_user)
     await _write_audit(
         db,
         action="asset.summary_generate",
@@ -6973,6 +7202,44 @@ async def review_summaries(
             results.append({"summary_id": str(uuid_s), "ok": False, "code": asset.code, "error": str(e)})
             continue
 
+        # 批 X（文案打通）：壳候选（脚本送审造的生产载体）在 ③ 审核台显形后，「过」走
+        # 轻量过审同一套判定（_approve_script_carrier）——壳没有原片，通用复核的形态闸
+        # 会把整篇脚本当超长文案拦下来（老问题「点过又过不了」的根因）。
+        # 改后通过（pass_edited）对壳没有意义：脚本定稿即冻结，要改回脚本库派生草稿。
+        if getattr(summary, "is_shell", False) and to_state in (RV_APPROVED, RV_PASSED_EDITED):
+            if to_state == RV_PASSED_EDITED:
+                results.append({
+                    "summary_id": str(uuid_s), "ok": False, "code": asset.code,
+                    "error": "脚本稿不支持「改后通过」：脚本定稿即冻结，要改回脚本库派生一条草稿再送审",
+                })
+                continue
+            own_script = (
+                await db.execute(select(AssetScript).where(AssetScript.carrier_summary_id == summary.id))
+            ).scalars().first()
+            if own_script is None:
+                results.append({
+                    "summary_id": str(uuid_s), "ok": False, "code": asset.code,
+                    "error": "这条壳候选找不到挂它的脚本（数据被手工改过），请从脚本库重送审",
+                })
+                continue
+            verdict = await _approve_script_carrier(
+                db,
+                script=own_script,
+                carrier=summary,
+                operator=current_user,
+                is_admin=is_admin,
+                self_allowed=self_allowed,
+                waive_reason=data.waive_reason,
+                book=book,
+                exemptions=exemptions,
+            )
+            results.append({
+                "summary_id": str(uuid_s),
+                "code": own_script.name,
+                **verdict,
+            })
+            continue
+
         before = {"audit_status": summary.audit_status, "text": summary.text}
         was_passed = summary.audit_status in REVIEW_PASSED_STATES
         waived: Optional[dict] = None
@@ -7461,15 +7728,14 @@ def _card_ratio_fields(resolution: Optional[str]) -> Dict[str, Any]:
 
 async def _resolve_card_assets(
     db: AsyncSession, raw_ids: Optional[List[str]]
-) -> List[AssetItem]:
-    """挑卡入参 → 素材行，**顺序原样保留**（同 id 重复出现只留第一次）。
+) -> List[AssetCard]:
+    """挑卡入参 → 角色卡行（`asset_cards`，11-25 批 W 起图片不再是素材），**顺序原样保留**
+    （同 id 重复出现只留第一次）。
 
-    三类脏输入当场 400 白话拒收，绝不允许静默变成"少一张卡"——少一张卡的任务
+    两类脏输入当场 400 白话拒收，绝不允许静默变成"少一张卡"——少一张卡的任务
     照样投得出去，烧的是号池额度，而且没人知道：
-      · id 不存在（含被删的素材）；
-      · 那条不是图片：视频当角色卡＝投一张会动的图，板侧 picDatas 只收图片，
-        失败报起来像坏文件，事后从生产单上看不出挂错了东西；
-      · 图片没落进桶（`file_key` 为空＝链接形态或上传失败行）。
+      · id 不存在（含被删的卡）；
+      · 卡没落进桶（`file_key` 为空＝上传失败行）。
     """
     wanted: List[str] = []
     for raw in raw_ids or []:
@@ -7481,32 +7747,24 @@ async def _resolve_card_assets(
     rows = list(
         (
             await db.execute(
-                select(AssetItem).where(AssetItem.id.in_([uuid.UUID(x) for x in wanted]))
+                select(AssetCard).where(AssetCard.id.in_([uuid.UUID(x) for x in wanted]))
             )
         ).scalars().all()
     )
     by_id = {str(r.id): r for r in rows}
-    cards: List[AssetItem] = []
+    cards: List[AssetCard] = []
     missing: List[str] = []
     for aid in wanted:
         a = by_id.get(aid)
         if a is None:
             missing.append(aid[:8])
             continue
-        if (getattr(a, "media_kind", None) or MEDIA_VIDEO) != MEDIA_IMAGE:
-            raise HTTPException(
-                status_code=400,
-                detail=(
-                    f"{a.code}（{a.file_name or '未命名'}）是视频，不能当角色卡：picDatas 只收图片。"
-                    "要当卡用的话先把定妆照当图片传进素材库（导入口支持 .jpg/.jpeg/.png/.webp）"
-                ),
-            )
         if not a.file_key:
             raise HTTPException(
                 status_code=400,
                 detail=(
-                    f"{a.code}（{a.file_name or '未命名'}）桶里没有文件（上传没成功或本来就是链接形态），"
-                    "挑它当卡＝投一张读不到的图，先重新入库再投产"
+                    f"{a.code}（{a.name or '未命名'}）桶里没有文件（上传没成功），"
+                    "挑它当卡＝投一张读不到的图，删掉重传一张"
                 ),
             )
         cards.append(a)
@@ -7514,8 +7772,8 @@ async def _resolve_card_assets(
         raise HTTPException(
             status_code=400,
             detail=(
-                f"这些角色卡在素材库里找不到（id 前 8 位：{'、'.join(missing)}）："
-                "多半是那条素材已被删除。刷新挑图列表重选，别拿旧弹窗里的快照投产"
+                f"这些角色卡在卡库里找不到（id 前 8 位：{'、'.join(missing)}）："
+                "多半是那张卡已被删除。刷新挑卡列表重选，别拿旧弹窗里的快照投产"
             ),
         )
     return cards
@@ -7585,7 +7843,7 @@ async def _card_sources_for(
         for x in (p.card_asset_ids or []):
             if str(x or "").strip():
                 ids.add(str(x).strip())
-    by_id: Dict[str, AssetItem] = {}
+    by_id: Dict[str, AssetCard] = {}
     if ids:
         uuids = []
         for x in ids:
@@ -7595,7 +7853,7 @@ async def _card_sources_for(
                 continue  # 脏值留到下面按"取不到"点名，这里别炸整批导出
         if uuids:
             found = (
-                await db.execute(select(AssetItem).where(AssetItem.id.in_(uuids)))
+                await db.execute(select(AssetCard).where(AssetCard.id.in_(uuids)))
             ).scalars().all()
             by_id = {str(a.id): a for a in found}
     out: Dict[str, List[Dict[str, Any]]] = {}
@@ -7611,19 +7869,19 @@ async def _card_sources_for(
             if a is None:
                 refs.append({
                     "asset_id": aid, "key": None, "bucket": None,
-                    "label": f"素材 {aid[:8]}（行已不在库里，卡取不到）",
+                    "label": f"角色卡 {aid[:8]}（已从卡库删除，卡取不到）",
                 })
                 continue
             if not a.file_key:
                 refs.append({
                     "asset_id": aid, "key": None, "bucket": None,
-                    "label": f"{a.code}（{a.file_name or '未命名'}）桶里没有文件",
+                    "label": f"{a.code}（{a.name or '未命名'}）桶里没有文件",
                 })
                 continue
             refs.append({
                 "asset_id": aid, "key": a.file_key,
                 "bucket": a.bucket or settings.MINIO_BUCKET_RAW,
-                "label": f"{a.code}（{a.file_name or '未命名'}）",
+                "label": f"{a.code}（{a.name or a.file_name or '未命名'}）",
                 "resolution": a.resolution,
                 **_card_ratio_fields(a.resolution),
             })
@@ -8261,25 +8519,35 @@ async def create_productions(
         _carrier_ids = [
             _as_uuid(k, "script_texts 的键") for k in _d_keys
         ]
+        # 批 AC（11-25 用户「从完整模式导过来的文案无法进行豆包投产」）：这里的键**不再限壳**。
+        # 原来 join `is_shell=true` 把镜像稿挡在了直投路外——可极简②「投豆包」对每条勾选脚本
+        # 都发 script_texts，完整模式导入/出文案镜像出来的行（载体＝真候选，is_shell=false）
+        # 于是整批 400「不是脚本的生产载体」。批 X 的设计本来就是「镜像让候选在脚本库可投」，
+        # 这条过滤与它自相矛盾。安全锁一条不少：①键必须是**某脚本的生产载体**（普通候选仍拒，
+        # 防把 script_texts 当绕展开的后门）；②投递正文必须逐字＝**载体过审正文**
+        # （AssetSummary.text——审的必须就是投的；壳的正文自创建起就被定稿冻结纪律锁死，
+        # 与脚本 body 恒等；镜像稿若被审核台改后过，投的是改后版，旧镜像撞比对即拒）。
         _carrier_rows = (
             await db.execute(
-                select(AssetScript.carrier_summary_id, AssetScript.body).where(
-                    AssetScript.carrier_summary_id.in_(_carrier_ids)
+                select(AssetScript.carrier_summary_id, AssetSummary.text)
+                .join(AssetSummary, AssetSummary.id == AssetScript.carrier_summary_id)
+                .where(
+                    AssetScript.carrier_summary_id.in_(_carrier_ids),
                 )
             )
         ).all()
-        _carrier_body = {str(cid): (body or "") for cid, body in _carrier_rows if cid is not None}
+        _carrier_body = {str(cid): (text or "") for cid, text in _carrier_rows if cid is not None}
         for k in _d_keys:
             _want = (data.script_texts.get(k) or "").strip()
             if k not in _carrier_body:
                 raise HTTPException(
                     status_code=400,
-                    detail=f"script_texts 的键 {k[:8]}… 不是脚本的生产载体（只能是极简模式送审过的脚本）",
+                    detail=f"script_texts 的键 {k[:8]}… 不是脚本的生产载体（只能是极简脚本库里的稿——送审过的或完整模式镜像进来的）",
                 )
             if _want != _carrier_body[k].strip():
                 raise HTTPException(
                     status_code=400,
-                    detail=f"脚本 {k[:8]}… 的投递正文与过审正文不一致（审的必须就是投的）——改过脚本请重新定稿并过审",
+                    detail=f"脚本 {k[:8]}… 的投递正文与过审正文不一致（审的必须就是投的）——改过稿请重新定稿过审；镜像稿以审核台最新过审正文为准",
                 )
             direct_texts[k] = _want
 
@@ -8288,12 +8556,17 @@ async def create_productions(
     # 放行——expand=false 建出一张没有正文的裸单；expand=true 把整篇脚本当钩子文案送去
     # autoclip 展开，展开稿对不上原稿还白烧一个钩子号。脚本载体只认脚本直投那一条路。
     _sid_uuids = [_as_uuid(x, "summary_id") for x in data.summary_ids]
+    # 批 X：只拦**壳**载体（is_shell）。镜像脚本指着的真候选照常可从五环投产——
+    # 镜像只是让候选在脚本库也可见可投，不改变候选本身的投产路径。
     _carrier_sids = {
         str(cid)
         for (cid,) in (
             await db.execute(
-                select(AssetScript.carrier_summary_id).where(
-                    AssetScript.carrier_summary_id.in_(_sid_uuids)
+                select(AssetScript.carrier_summary_id)
+                .join(AssetSummary, AssetSummary.id == AssetScript.carrier_summary_id)
+                .where(
+                    AssetScript.carrier_summary_id.in_(_sid_uuids),
+                    AssetSummary.is_shell.is_(True),
                 )
             )
         ).all()
@@ -11618,6 +11891,7 @@ async def list_outputs(
     kind: Optional[str] = None,
     qc_status: Optional[str] = None,
     owner: Optional[str] = None,
+    owner_id: Optional[str] = None,
     include_trial: bool = False,
     limit: int = 100,
     offset: int = 0,
@@ -11664,6 +11938,16 @@ async def list_outputs(
                 select(AssetProduction.id).where(AssetProduction.created_by == current_user.id)
             ),
         ))
+    if owner_id and owner_id.strip():
+        # 批 AA：按投产人点名筛。与 owner=me 不同，公共拼接产物（production_id NULL）
+        # 不冒充任何人的作品，点名时不出。
+        conds.append(
+            AssetOutput.production_id.in_(
+                select(AssetProduction.id).where(
+                    AssetProduction.created_by == _as_uuid(owner_id, "owner_id")
+                )
+            )
+        )
     # 试产单的成片（2026-11-12）：默认不进成片墙/交付链路——它们只进审核台判定。
     # include_trial=true（审核台试产区拉片用）才放开；单点 production_id 查询不过滤
     #（详情/打包单点口自己有闸）。
@@ -11714,7 +11998,12 @@ async def list_outputs(
         ).all()
         prod_names = {r[0]: r[1] for r in prod_rows}
         # A′：投产人显示名（片层灰字标注；拼接产物 production_id NULL＝公共，前端标注）
+        # 批 V 修的一处**静默错键**：`_user_names` 的键是「用户 id 字符串」，原先下面直接拿
+        # `o.production_id`（生产单 id）去查它——两个不同实体的 id 永不相等，所以成片卡上那句
+        # 「投：某人」在现网恒为 null、灰字从来没露过面（用例只断言了 `/productions` 口的
+        # owner_name，没盖住这个口）。补一层 生产单 → 用户 id 字符串 的映射。
         prod_owner_names = await _user_names(db, {r[2] for r in prod_rows if r[2]})
+        prod_owner = {r[0]: str(r[2]) for r in prod_rows if r[2]}
         # 首帧：每个产物最多 1 张 output_thumb（部分唯一索引保证）
         frame_rows = (
             await db.execute(
@@ -11757,7 +12046,11 @@ async def list_outputs(
                 # 批 K：卡片标注 + 缩略图（没帧 = null，前端画占位不报错）
                 "asset_code": codes.get(o.asset_id),
                 "hook_code": prod_names.get(o.production_id) if o.production_id else None,
-                "owner_name": prod_owner_names.get(o.production_id) if o.production_id else None,
+                "owner_name": prod_owner_names.get(prod_owner[o.production_id])
+                if o.production_id and o.production_id in prod_owner
+                else None,
+                # 批 AA：回显投产人 id，前端「上传人」筛选下拉的候选就从行里收
+                "owner_id": prod_owner.get(o.production_id) if o.production_id else None,
                 "thumb_url": thumb_urls.get(o.id),
                 # 11-24 需求三：矩阵拼的成片带上「哪支钩子×哪条正片＋叠了什么」，
                 # 没这个快照的行是 null。
@@ -11834,6 +12127,7 @@ async def list_output_groups(
     kind: Optional[str] = None,
     qc_status: Optional[str] = None,
     owner: Optional[str] = None,
+    owner_id: Optional[str] = None,
     limit: int = 100,
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
@@ -11862,6 +12156,16 @@ async def list_output_groups(
                 select(AssetProduction.id).where(AssetProduction.created_by == current_user.id)
             ),
         ))
+    if owner_id and owner_id.strip():
+        # 批 AA：按投产人点名筛，与 /assets/outputs 同口径——拼接公共产物（production_id
+        # NULL）不冒充任何人的作品，点名时不出；组层计数跟着收窄，点开看到的才对得上。
+        conds.append(
+            AssetOutput.production_id.in_(
+                select(AssetProduction.id).where(
+                    AssetProduction.created_by == _as_uuid(owner_id, "owner_id")
+                )
+            )
+        )
     if batch_id:
         conds.append(
             AssetOutput.asset_id.in_(
@@ -12043,6 +12347,324 @@ async def list_output_groups(
         "groups": groups,
         # 空态要说真话用的三个数（见 `_outputs_awaiting`）
         "awaiting": awaiting,
+    }
+
+
+# 成片墙占位条里「板面失败」这一堆的回看窗口（小时）。
+# 为什么不摆全量失败：失败行是**永久累积**的（重投/改判都留痕），墙顶放一条越滚越长的
+# 红卡列，两周后这屏就没人看了。这个条要答的是「我这批投出去的结果怎么样」，
+# 所以只摆当天的现场；更早的账走生产单面板的状态筛选，那里本来就能查。
+_WALL_FAILED_WINDOW_HOURS = 24
+
+
+@router.get("/assets/outputs/inflight")
+async def list_inflight_outputs(
+    owner: Optional[str] = None,
+    owner_id: Optional[str] = None,
+    batch_id: Optional[str] = None,
+    limit: int = 100,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """投出去还没回片的单子：给成片墙摆「豆包正在生成中」的灰占位卡（批 V 需求②）。
+
+    2026-11-25 用户口径：「投了豆包之后，在豆包返回之前，看成片的地方最好也能把这个任务
+    先显示出来，并标注一个状态（比如"豆包正在生成中"），要不然不知道目前是什么情况。」
+    以前墙只在**空态**里给一句「N 张已投板」——墙上只要有一条成片，那 N 张在途的单子
+    就一点痕迹都没有，一线分不清「豆包还没出片」和「系统压根没记上」。
+    同一轮用户还点了「把失败/超时也标出来」，所以这里给**两类**行（`bucket` 分岔）：
+    `generating`＝还在跑（超 `slow_after_minutes` 由前端改成「比平时久」措辞）、
+    `failed`＝板面判了失败／人工改判失败，且失败时间落在 `_WALL_FAILED_WINDOW_HOURS` 内。
+
+    四条口径上的讲究：
+    - **在途判据与 `_outputs_awaiting` 同一套**（非终态 且（已投板状态 或 已有人工回写的 tid）），
+      差别只在这里给逐条、那里给数。两处若各写一套，空态那句「20 张在途」和占位卡的
+      条数早晚会对不上，而那正是本口要消灭的困惑。
+    - **只查自己库**：`board_tid`/`board_name`/`board_last_status`/`board_last_check_at`/
+      `attempts`/`error` 都是批 L 轮询与人工回写落下的列，0 次后台请求、0 花费——
+      这个口会被墙每 20 秒轮一次，绝不能顺手去查企微后台。
+    - owner／批次筛选跟墙一致，否则「只看这批」会把别批的在途单摆进来；试产单不进交付墙，
+      占位也不摆（与 `/assets/outputs` 的 `include_trial` 默认口径对齐）。
+    - 失败只**报**不**判**：这一栏不改任何状态，重投仍走生产单面板（那里才有号池/审计口径）。
+    """
+    if owner not in (None, "", "me", "all"):
+        raise HTTPException(status_code=400, detail="owner 只支持 me（我的链路）或 all（全量），缺省=all")
+    scope = []
+    if owner == "me":
+        scope.append(AssetProduction.created_by == current_user.id)
+    if owner_id and owner_id.strip():
+        # 批 AA：墙「按上传人」筛选时在途占位卡同口径，否则选了人还冒出别人的生成中卡
+        scope.append(AssetProduction.created_by == _as_uuid(owner_id, "owner_id"))
+    if batch_id:
+        scope.append(AssetProduction.batch_id == _as_uuid(batch_id, "batch_id"))
+    cap = min(max(1, limit), 200)
+    now = datetime.utcnow()
+    cut = now - timedelta(hours=_WALL_FAILED_WINDOW_HOURS)
+
+    gen_conds = scope + [
+        # 批 Y（11-25 删单口上线后必须一起改）：作废三态不许留在在途里——在途第二臂
+        # `board_tid is not None` 本意是捞「状态没回写但板上确有其单」的行，人工删掉的
+        # 单也有 board_tid，不显式排掉它会继续挂在墙上装「还在出片」。
+        AssetProduction.status.notin_((PR_SUCCESS, PR_FAILED, PR_CANCELLED, PR_SUPERSEDED, PR_SKIPPED)),
+        or_(
+            AssetProduction.status.in_((PR_QUEUED, PR_RUNNING)),
+            AssetProduction.board_tid.is_not(None),
+        ),
+        AssetProduction.is_trial.isnot(True),
+    ]
+    failed_conds = scope + [AssetProduction.status == PR_FAILED, AssetProduction.is_trial.isnot(True)]
+    last_seen = func.coalesce(AssetProduction.completed_at, AssetProduction.board_last_check_at)
+    failed_conds_win = failed_conds + [or_(last_seen >= cut, last_seen.is_(None))]
+
+    async def _count(conds) -> int:
+        return int(
+            (
+                await db.execute(
+                    select(func.count()).select_from(AssetProduction).where(and_(*conds))
+                )
+            ).scalar()
+            or 0
+        )
+
+    gen_total = await _count(gen_conds)
+    # 窗口内／窗口外分开数：卡只摆窗口内的，但"另有几张更早的失败"必须说得出数，
+    # 否则一线只会以为系统吞了单子。
+    failed_total = await _count(failed_conds)
+    failed_recent_total = await _count(failed_conds_win)
+    gen_rows = list(
+        (
+            await db.execute(
+                select(AssetProduction)
+                .where(and_(*gen_conds))
+                .order_by(AssetProduction.created_at.desc())
+                .limit(cap)
+            )
+        ).scalars()
+    )
+    failed_rows = list(
+        (
+            await db.execute(
+                select(AssetProduction)
+                .where(and_(*failed_conds_win))
+                .order_by(last_seen.desc(), AssetProduction.created_at.desc())
+                .limit(cap)
+            )
+        ).scalars()
+    )
+    rows = gen_rows + failed_rows
+
+    codes: Dict[uuid.UUID, str] = {}
+    titles: Dict[uuid.UUID, str] = {}
+    batch_codes: Dict[uuid.UUID, str] = {}
+    owner_names: Dict[str, str] = {}
+    if rows:
+        for r in (
+            await db.execute(
+                select(AssetItem.id, AssetItem.code, AssetItem.title).where(
+                    AssetItem.id.in_({p.asset_id for p in rows})
+                )
+            )
+        ).all():
+            codes[r[0]] = r[1]
+            titles[r[0]] = r[2] or ""
+        bid_set = {p.batch_id for p in rows if p.batch_id}
+        if bid_set:
+            for r in (
+                await db.execute(select(AssetBatch.id, AssetBatch.code).where(AssetBatch.id.in_(bid_set)))
+            ).all():
+                batch_codes[r[0]] = r[1]
+        owner_names = await _user_names(db, {p.created_by for p in rows if p.created_by})
+
+    def _elapsed(p: AssetProduction) -> Optional[int]:
+        """投出去多久了（分钟）：以 started_at 为准，没写过的老单退回建单时间。"""
+        base = p.started_at or p.created_at
+        if base is None:
+            return None
+        return max(0, int((now - base).total_seconds() // 60))
+
+    def _failed_minutes(p: AssetProduction) -> Optional[int]:
+        base = p.completed_at or p.board_last_check_at
+        if base is None:
+            return None
+        return max(0, int((now - base).total_seconds() // 60))
+
+    def _row(p: AssetProduction, bucket: str) -> dict:
+        return {
+            "production_id": str(p.id),
+            "bucket": bucket,
+            "status": p.status,
+            "hook_code": p.hook_code,
+            "asset_id": str(p.asset_id),
+            "asset_code": codes.get(p.asset_id),
+            "asset_title": titles.get(p.asset_id) or None,
+            "batch_id": str(p.batch_id) if p.batch_id else None,
+            "batch_code": batch_codes.get(p.batch_id) if p.batch_id else None,
+            # `_user_names` 的键是**字符串** uuid（不是 UUID 对象），别拿 ORM 的 UUID 直接查
+            "owner_name": owner_names.get(str(p.created_by)) if p.created_by else None,
+            "board_tid": p.board_tid,
+            "board_name": p.board_name,
+            "board_total": p.board_total or 1,
+            "board_date": utc_iso(p.board_date) if p.board_date else None,
+            "board_last_status": p.board_last_status,
+            "board_last_check_at": utc_iso(p.board_last_check_at) if p.board_last_check_at else None,
+            "attempts": p.attempts or 0,
+            "dispatched_at": utc_iso(p.started_at) if p.started_at else None,
+            "minutes_since_dispatch": _elapsed(p),
+            "created_at": utc_iso(p.created_at),
+            # 失败那类才用得上：成因原文（人工回写／板面判读都写这一列）＋离失败多久
+            "error": p.error if bucket == "failed" else None,
+            "failed_at": utc_iso(p.completed_at) if (bucket == "failed" and p.completed_at) else None,
+            "minutes_since_failed": _failed_minutes(p) if bucket == "failed" else None,
+        }
+
+    return {
+        "owner": owner or "all",
+        # 兼容一个字段名：老口径的 `total`＝在途张数（占位卡的第一堆）
+        "total": gen_total,
+        "inflight_total": gen_total,
+        "failed_total": failed_total,
+        "failed_window_hours": _WALL_FAILED_WINDOW_HOURS,
+        # 摆出来的失败卡之外，还有多少张更早的（不摆、只报数，指去生产单）
+        "failed_older": max(0, failed_total - failed_recent_total),
+        # 出片正常 25 分钟上下。慢的判断基准直接取**轮询窗口本身**（`ASSET_BOARD_POLL_MAX_MINUTES`，
+        # 默认 45 分）：过了这个点后台协程已经不再跟踪这张单，卡上的状态再也不会自己动了——
+        # 此时该说的不是「失败了」（只有板面/人工能判），而是「没人替你盯着了，去看生产单」。
+        "slow_after_minutes": int(round(_board_poll_max_minutes())),
+        "items": [_row(p, "generating") for p in gen_rows]
+        + [_row(p, "failed") for p in failed_rows],
+    }
+
+
+@router.post("/assets/productions/{production_id}/cancel")
+async def cancel_inflight_production(
+    production_id: str,
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: AsyncSession = Depends(get_db),
+    _role_gate: User = Depends(require_roles(*_REVIEW_ROLES)),
+):
+    """在途单人工删单（批 Y，11-25 用户口径：「成片墙没有删除功能，超时生成的豆包素材
+    无法删掉」）。
+
+    只管 `queued/running`（已投板未回片）——这正是墙上超时也不动的灰卡。`success` 的
+    账是既成事实，要清的是片子，走产物删除口；`failed` 留失败条由板面/人工判读，
+    覆盖成 cancelled 会把「败了几张」的口径改脏；作废三态本身就不该再出现在墙上。
+
+    下游不用新加任何守卫（11-05 起 `cancelled` 的读口全部就位，只差这个写口）：
+    回收只认点名后的状态迁移表，作废态在 `_block` 里被拒（10380）→ 删掉的单就算
+    豆包后来真回片，回收那一步也只是把片子报丢，不会复活；导出/交付集同样禁作废态。
+    """
+    p = (
+        await db.execute(
+            select(AssetProduction).where(AssetProduction.id == _as_uuid(production_id, "production_id"))
+        )
+    ).scalar_one_or_none()
+    if p is None:
+        raise HTTPException(status_code=404, detail="这条生产单不存在")
+    if p.status not in (PR_QUEUED, PR_RUNNING):
+        raise HTTPException(
+            status_code=409,
+            detail=f"只有已投板未回片的单能从这里删（当前状态 {p.status}）；"
+                   "成片走产物删除口，失败单留在失败条里判读",
+        )
+    was = p.status
+    mins = None
+    if p.started_at:
+        mins = int((datetime.utcnow() - p.started_at).total_seconds() // 60)
+    p.status = PR_CANCELLED
+    p.error = (
+        f"成片墙人工删单（投出{'约 ' + str(mins) + ' 分钟' if mins is not None else ''}未回片）"
+        f"：操作人 {current_user.username}"
+    )[:500]
+    await _write_audit(
+        db,
+        action="asset.production.cancel",
+        operator=current_user,
+        target_type="asset_production",
+        target_id=p.id,
+        before={"status": was, "error": None},
+        after={"status": PR_CANCELLED, "error": p.error},
+    )
+    await db.commit()
+    return {"ok": True, "id": str(p.id), "status": p.status, "error": p.error}
+
+
+class OutputsDeleteRequest(BaseModel):
+    ids: List[str] = Field(..., description="要点名的产物 id（成片墙单卡删除或勾选批量）")
+    reason: Optional[str] = Field(None, description="删因（进审计：超时/坏片/重复…）")
+
+
+@router.post("/assets/outputs/delete")
+async def delete_outputs(
+    data: OutputsDeleteRequest,
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: AsyncSession = Depends(get_db),
+    _role_gate: User = Depends(require_roles(*_REVIEW_ROLES)),
+):
+    """成片彻底删除（批 Y）：删 `asset_outputs` 行＋尽力删 MinIO 对象，一次审计。
+
+    权限闸跟投板/回收同一圈人（`_REVIEW_ROLES`）：墙本来就是这批人在清，成片是谁投的
+    在这层不重要——审计记的是**谁删的**。
+
+    刻意**不设引用拦截**（与 `delete_asset` 不同）：asset_outputs 是叶子表，没有别的表
+    外键指向它（`composed_from_output_id` 只是追溯列，无 FK）；生产单行的 success 台账
+    也不靠产物行存活——删掉这条片子，「这张单成过片」仍是事实。真要拦只会把「删一条
+    重复片」变成全墙删不动。
+
+    尽力语义照 `delete_asset` 的口径：桶对象删不掉只记日志、不拦 DB 删除——宁可桶里
+    多一个孤儿对象，别让 MinIO 抖动把删卡操作卡死。审计走 strict（删完必须查得到
+    谁删了哪些，写不进审计就整个拒绝，先审后删）。
+    """
+    ids = [str(x).strip() for x in (data.ids or []) if str(x).strip()]
+    if not ids:
+        raise HTTPException(status_code=400, detail="ids 不能为空")
+    if len(ids) > 200:
+        raise HTTPException(status_code=400, detail="一次最多删 200 条，多了分批")
+    uuids, invalid = [], []
+    for raw in ids:
+        try:
+            uuids.append(_as_uuid(raw, "id"))
+        except HTTPException:
+            invalid.append(raw)
+    rows = (await db.execute(select(AssetOutput).where(AssetOutput.id.in_(uuids)))).scalars().all() if uuids else []
+    found = {str(r.id): r for r in rows}
+    deleted, files_failed = [], []
+    snapshots = []
+    for r in rows:
+        snap = {
+            "id": str(r.id), "kind": r.kind, "file_name": r.file_name,
+            "file_key": r.file_key, "bucket": r.bucket, "file_size": r.file_size,
+            "production_id": str(r.production_id) if r.production_id else None,
+        }
+        snapshots.append(snap)
+        if r.file_key and r.bucket:
+            if not await delete_file(r.bucket, r.file_key):
+                files_failed.append(str(r.id))
+        await db.delete(r)
+        deleted.append(str(r.id))
+    not_found = [x for x in ids if x not in found and x not in invalid]
+    await _write_audit(
+        db,
+        action="asset.outputs.delete",
+        operator=current_user,
+        target_type="asset_output",
+        target_id=None,
+        before={"count": len(deleted), "items": snapshots},
+        after={
+            "deleted": deleted,
+            "reason": (data.reason or "")[:200],
+            "files_failed": files_failed,
+            "invalid": invalid[:10],
+            "not_found": not_found[:10],
+        },
+        strict=True,
+    )
+    await db.commit()
+    return {
+        "deleted": len(deleted),
+        "ids": deleted,
+        "files_failed": files_failed,
+        "invalid": invalid,
+        "not_found": not_found,
     }
 
 
@@ -15308,23 +15930,31 @@ async def _enqueue_preview(
 
 
 def _not_script_carrier(col: Any, via_asset: bool = False):
-    """「不是脚本的生产载体」过滤条件（极简模式 S1，2026-11-23）。
+    """「不是脚本的生产载体」过滤条件（极简模式 S1；11-25 批 X 改读 is_shell 列）。
 
     脚本库给每个脚本配一个素材壳＋候选行当生产载体（生产单必须挂在候选文案上），
     但载体**不是钩子文案**：正文是整篇脚本、不过 ≤80 字形态闸。混进五环的列表会
     ①污染「等审核」角标 ②出现在「从过审文案开单」挑选器里（对它做 autoclip 展开＝
     把一篇脚本当文案展开，白烧钩子号）。所以五环的 ②③ 读口默认把载体及其素材壳藏起来，
     极简模式自己的读口（/assets/scripts）不走这里。
+
+    批 X 为什么改读列：原来判别是**引用式**（有脚本指着它＝壳），批 X 的镜像脚本会把
+    **真候选**也指给脚本（carrier_summary_id 指真候选，候选过审＝脚本可投）——引用式
+    会把真候选误藏进 ②③。改成壳自带 `is_shell=true`（_ensure_script_carrier 造壳时置），
+    真候选永远不藏。存量壳由 scripts/backfill_summary_is_shell.py 补标。
     """
     if via_asset:
+        # 该素材名下有任何壳候选行（col=AssetItem.id，内表是 AssetSummary——异表才能正确相关）
         return ~exists(
-            select(AssetScript.id)
-            .join(AssetSummary, AssetSummary.id == AssetScript.carrier_summary_id)
-            .where(AssetSummary.asset_id == col)
+            select(AssetSummary.id).where(
+                AssetSummary.asset_id == col,
+                AssetSummary.is_shell.is_(True),
+            )
         )
-    return ~exists(
-        select(AssetScript.id).where(AssetScript.carrier_summary_id == col)
-    )
+    # 摘要侧就一行，直接判列。⚠️ 不能写 `exists(… WHERE AssetSummary.id == col)`：
+    # col 就是外层这列，自比较不会触发相关子查询，EXISTS 变成全局「存在任一壳」，
+    # NOT EXISTS 把整张表过滤成 0（2026-11-25 本机实测抓出来的）。
+    return AssetSummary.is_shell.is_(False)
 
 
 def _split_ids(raw: Optional[str], field: str) -> List[str]:
@@ -15372,7 +16002,10 @@ def _split_ids(raw: Optional[str], field: str) -> List[str]:
 
 _SCRIPT_NAME_MAX = 60
 _SCRIPT_BODY_MAX = 20000          # 对齐 prompt-elements/extract 的单篇上限
-_SCRIPT_BATCH_MAX = 50            # 送审/过审/投产单次点名的脚本数上限
+_SCRIPT_BATCH_MAX = 300           # 送审/过审单次点名的脚本数上限。批 AB（11-25 用户「批量审核通过去掉50条限制」）：
+                                  # 原来是 50——比脚本列表一页（200）还小，全选一把必被拒。抬到与审核台
+                                  # 批量审核同一口径（summaries/review ≤300）：留这个数不是卡量，
+                                  # 是防「一次点穿整个库」把几百次载体补建/风险重扫塞进同一个同步请求。
 _SCRIPT_CARRIER_SOURCE = SOURCE_LINK   # 文本壳的既有约定（贴文案导入同款：link 且无 url）
 
 
@@ -15523,11 +16156,69 @@ async def _ensure_script_carrier(
         is_recommended=True,
         audit_status=RV_PENDING,
         category_id=script.category_id,
+        is_shell=True,
     )
     db.add(carrier)
     await db.flush()
     script.carrier_summary_id = carrier.id
     return carrier
+
+
+async def _mirror_scripts_for_summaries(
+    db: AsyncSession, summaries: List[AssetSummary], *, operator: User
+) -> List[AssetScript]:
+    """批 X 写入面打通（11-25 用户口径「两种模式下的文案数据要打通」）：候选 → 脚本行镜像。
+
+    每条真候选同步落一行**可投稿**脚本，carrier_summary_id **直接指真候选**——
+    候选在 ③ 过审的那一刻，极简脚本库的那条立即可投（produce 闸门读的就是载体
+    审核态，不需要任何同步写）。载体判别读 is_shell 列（同批改属性式），
+    真候选不会被误判成壳藏进 ②③。
+
+    幂等：同 owner 同正文的在用脚本已存在（`_find_twin_ready`）就不新建——
+    若它还没挂载体，把真候选挂给它（收编：手写稿撞上候选正文＝同一篇文案）。
+    失败不阻断主流程：镜像挂了只影响极简可见性，候选本体已落库，打日志不抛。
+    """
+    summaries = [x for x in summaries if (x.text or "").strip()]
+    if not summaries:
+        return []
+    try:
+        title_map = {}
+        asset_ids = {x.asset_id for x in summaries if x.asset_id}
+        if asset_ids:
+            trows = (
+                await db.execute(
+                    select(AssetItem.id, AssetItem.title).where(AssetItem.id.in_(asset_ids))
+                )
+            ).all()
+            title_map = {str(r[0]): (r[1] or "") for r in trows}
+        made = []
+        for summary in summaries:
+            text = summary.text.strip()
+            body_hash = _script_hash(text)
+            twin = await _find_twin_ready(db, operator.id, body_hash)
+            if twin is not None:
+                if not twin.carrier_summary_id:
+                    twin.carrier_summary_id = summary.id
+                continue
+            title = (title_map.get(str(summary.asset_id)) or "").strip() or "未命名"
+            row = AssetScript(
+                owner_id=operator.id,
+                name=f"候选·{title[:26]}·{summary.seq}号"[:60],
+                body=text,
+                state=SCRIPT_READY,
+                source_kind="mirror",
+                origin_asset_id=summary.asset_id,
+                carrier_summary_id=summary.id,
+                body_hash=body_hash,
+            )
+            db.add(row)
+            made.append(row)
+        if made:
+            await db.flush()
+        return made
+    except Exception:  # noqa: BLE001 — 镜像失败不把导入/出文案整枪打死
+        logger.exception("候选镜像脚本落库失败（不影响候选本体），本批 %s 条没进脚本库", len(summaries))
+        return []
 
 
 async def _serialize_scripts(
@@ -15659,28 +16350,6 @@ async def _find_twin_draft(db: AsyncSession, owner_id: Any, body_hash: str, *, b
     return (await db.execute(select(AssetScript).where(and_(*conds)).limit(1))).scalar_one_or_none()
 
 
-async def _take_hook_codes_audited(db: AsyncSession, operator: User, count: int) -> Tuple[List[str], List[str], Optional[str]]:
-    """取号＋留痕（与 `POST /assets/hook-codes/take` 同一条纪律）：取号是「一发即烧」的
-    外部动作，成没成都要有一条 `asset.hook_code.take` 审计——号在共享台账烧掉了，
-    系统里却查无此号，是没法对账的。"""
-    codes, overflow, err = await _take_hook_codes(count)
-    await _write_audit(
-        db,
-        action="asset.hook_code.take",
-        operator=operator,
-        target_type="asset_production",
-        target_id=None,
-        after={
-            "count": int(count),
-            "codes": list(codes[:20]),
-            "overflow_discarded": list(overflow[:20]),
-            "error": (err or "")[:200],
-            "via": "script_produce",
-        },
-    )
-    return codes, overflow, err
-
-
 @router.post("/assets/scripts", status_code=201)
 async def create_script(
     data: ScriptCreateRequest,
@@ -15757,6 +16426,7 @@ async def list_scripts(
         None, description="按载体的审核态筛：pending 待审／approved 已过审／none 还没送审；不传＝不限"
     ),
     q: Optional[str] = Query(None, description="按脚本名或正文模糊搜"),
+    owner_id: Optional[str] = Query(None, description="按上传人精确筛（用户 id）；给了它 owner 参数让位"),
     page: int = 1,
     page_size: int = Query(50, ge=1, le=200),
     current_user: User = Depends(get_current_user),
@@ -15782,7 +16452,11 @@ async def list_scripts(
             status_code=400, detail=f"state 里有不认的值：{'、'.join(bad)}（只认 {'/'.join(SCRIPT_STATES)}）"
         )
     conds.append(AssetScript.state.in_(states))
-    if owner == "me":
+    if owner_id and owner_id.strip():
+        # 批 AA：「按上传人筛」精确到某个人**写的**——收藏并集只在 owner=me 那侧生效，
+        # 点名的时候把别人的收藏混进来就不是"看这个人"了。给了 owner_id 就跳过 owner。
+        conds.append(AssetScript.owner_id == _as_uuid(owner_id, "owner_id"))
+    elif owner == "me":
         my_favs = select(AssetScriptFavorite.script_id).where(
             AssetScriptFavorite.user_id == current_user.id
         )
@@ -16228,26 +16902,97 @@ async def produce_from_scripts(
             ),
         )
 
-    # 取号：一脚本一号（一发即烧）。手工粘了号就用手工的，没粘就后端代取。
+    # ── 取号：一钩一号、一发即烧，所以**先吃文案名下已预取的号，缺几个补几个** ──
+    # 2026-11-25 用户本机一枪连撞两个真问题（旧写法是无条件 `_take_hook_codes(len(picked))`）：
+    #   ① 导入/出文案那三个入口早就把号预取在 `asset_summaries.hook_code` 上了
+    #      （`_auto_park_hook_codes`，见 8-13），极简开单不看预取位、整批新取一遍
+    #      ＝同一篇稿烧两次号；
+    #   ② 只取到一半时把号丢回审计就 502，那几个号在共享台账已烧、系统侧谁也不认，
+    #      重发再取一批＝白废。
+    # 现在走「挂到预取位上再逐条读回来」：部分成功也不丢，下一枪复用（`create_productions`
+    # 顶槽即清空），话术里点名差几个、已挂的号去哪了、怎么补。
+    carriers = [carrier_of[str(s.id)] for s in picked]
     codes: List[str] = []
+    gaps = [c for c in carriers if not str(c.hook_code or "").strip()]
     if data.hook_codes:
-        codes = [c.strip().upper() for c in data.hook_codes if (c or "").strip()]
-        if len(codes) != len(picked):
+        # 自动取号被拦下时前端摆出的「我自己贴号」退路：**只补还空着的那些槽**。
+        # 为什么不是"整批按顺序贴"：预取位上已经挂到号的几条（上一枪烧过的）再让人贴一遍，
+        # 等于把新号挂到已经有主的稿上、旧号继续空占——一钩一号就破了。
+        pasted = [str(c or "").strip().upper() for c in data.hook_codes if str(c or "").strip()]
+        if len(pasted) != len(gaps):
             raise HTTPException(
                 status_code=400,
-                detail=f"手工填的钩子编号数量不对：{len(picked)} 个脚本要 {len(picked)} 个号，收到 {len(codes)} 个",
+                detail=(
+                    f"贴的钩子编号数量不对：这 {len(picked)} 条里还缺 {len(gaps)} 个号，"
+                    f"收到 {len(pasted)} 个（每行一个，按勾选顺序贴到缺号的那几条上；"
+                    "已经预取到号的几条不用再贴）"
+                ),
             )
+        if len(set(pasted)) != len(pasted):
+            raise HTTPException(status_code=400, detail="手工贴的编号里有重号：一钩一号，一条脚本只能占一个")
+        for carrier, code in zip(gaps, pasted):
+            carrier.hook_code = code
+        await db.flush()
+        codes = [str(c.hook_code).strip().upper() for c in carriers]
     else:
-        codes, _overflow, err = await _take_hook_codes_audited(db, current_user, len(picked))
-        if len(codes) < len(picked):
+        park = await _auto_park_hook_codes(db, carriers, operator=current_user, source="script_produce")
+        await db.flush()
+        short = [c for c in carriers if not str(c.hook_code or "").strip()]
+        if short:
+            got = len(carriers) - len(short)
+            cmd_unset = not (getattr(settings, "ASSET_HOOK_ID_CMD", "") or "").strip()
+            if not got:
+                # `_auto_park_hook_codes` 的纪律是「只在真钉上号时写审计」（8-13），但极简这一枪
+                # 是整批开单被拦下，一个号都没落地——留一条失败留痕，否则台账查无此役
+                # （旧路径靠 `_take_hook_codes_audited` 必写一条 take 审计，别把这条纪律丢了）。
+                await _write_audit(
+                    db,
+                    action="asset.hook_code.take",
+                    operator=current_user,
+                    target_type="asset_hook_code",
+                    target_id=None,
+                    after={
+                        "count": len(carriers),
+                        "codes": [],
+                        "error": str(park.get("reason") or "")[:200],
+                        "via": "script_produce",
+                    },
+                )
+            # 已经钉上的号**留在文案预取位**（回滚等于再白烧一次），下一枪直接复用
             await db.commit()
+            # 「怎么补」这句话必须对准**真实卡点**：命令没配 / 预取旋钮被关 / 取号脚本自己坏了，
+            # 三种情况下「重试有没有用」是相反的答案（用户口径：不能给一个模糊的「稍后重试」）。
+            reason = str(park.get("reason") or "")
+            if "自动预取未开启" in reason:
+                how = ("这台服务把自动预取关掉了（ASSET_AUTO_PARK_HOOK_CODES=false），重试没有用："
+                       "要么管理员把旋钮打开，要么在这屏点「我自己贴号」，")
+            elif cmd_unset:
+                how = ("这台服务的 .env 里没装配号命令（ASSET_HOOK_ID_CMD 是空的），所以重试没有用："
+                       "要么管理员把取号命令配好并重启服务，要么在这屏点「我自己贴号」，")
+            else:
+                how = "取号那边修好后直接重发这一批（已挂上的号会复用、不重取）；不想等就在这屏点「我自己贴号」，"
             raise HTTPException(
                 status_code=502,
-                detail=f"钩子编号没取够（要 {len(picked)} 个、得 {len(codes)} 个）：{err or '脚本没给原因'}"
-                       + "——这批没有建单，稍后重试；已取到的号已记在共享台账里",
+                detail=(
+                    f"{_HOOK_TAKE_MARKER}:{len(short)}】"
+                    + f"这 {len(picked)} 条没建单：钩子编号差 {len(short)} 个"
+                    f"（{reason or '取号脚本没给原因'}）。"
+                    + (
+                        f"已取到的 {got} 个号挂在对应文案的预取位上，重发这一批会直接复用、不重复烧号。"
+                        if got else "共享台账上一个号也没烧。"
+                    )
+                    + how
+                    + "把服务器上跑 hook_id.py 取到的号贴进来（每行一个，只贴还缺号的那几条，"
+                    "已经挂上号的不用再贴）。"
+                ),
             )
+        codes = [str(c.hook_code).strip().upper() for c in carriers]
 
-    bodies = {str(s.carrier_summary_id): s.body for s in picked}
+    # 批 AC（11-25 用户「从完整模式导过来的文案无法进行豆包投产」）：喂给建单口的
+    # 是载体的**过审正文**，不是脚本 body——壳载体两者恒等（定稿冻结纪律保证），
+    # 镜像稿的候选若被审核台「改后通过」，该投的是改后那一版（审的＝投的），
+    # 旧镜像正文不参与投递；create_productions 里还会逐字比对兜底。
+    bodies = {str(s.carrier_summary_id): (carrier_of[str(s.id)].text or "") for s in picked}
     produce_res = await create_productions(
         ProduceRequest(
             summary_ids=list(bodies.keys()),
@@ -16298,17 +17043,30 @@ async def produce_from_scripts(
 
     # 建完直接投板：后台任务，受理即回。逐批人工确认＝屏 2 那一下「投豆包」按钮本身
     #（与五环 11-12 钱面下架后的口径一致：按钮就是那一下人工确认）。
-    dispatch_ack = await dispatch_productions(
-        DispatchRequest(
-            ids=production_ids,
-            confirm=True,
-            async_mode=True,
-            cross_person_confirm=data.cross_person_confirm,
-        ),
-        current_user,
-        db,
-        current_user,
-    )
+    #
+    # 但**投板被拒不能把整枪打成 400**（2026-11-25 本机实测抓出来的真 bug）：
+    # 单在 `create_productions` 里已经落库了，这一句再抛「自动投板还没启用」，界面就显示
+    # 「投豆包没成功」——可单确实建出来了。人一看没成就再点一次，第二次又建一单（重号检查
+    # 拦不住：上一枪的号已经挂在上一张单上了）。所以降级成响应里的 dispatch 结果：
+    # 建单算成功，投板没投上照实说，并把「接下来怎么办」讲清楚。
+    try:
+        dispatch_ack = await dispatch_productions(
+            DispatchRequest(
+                ids=production_ids,
+                confirm=True,
+                async_mode=True,
+                cross_person_confirm=data.cross_person_confirm,
+            ),
+            current_user,
+            db,
+            current_user,
+        )
+    except HTTPException as exc:   # noqa: PERF203 — 只此一处，降级面就是「这一枪没投上板」
+        dispatch_ack = {
+            "queued": False,
+            "job_id": None,
+            "error": str(exc.detail)[:400],
+        }
     await _write_audit(
         db,
         action="asset.script.produce",
@@ -16325,6 +17083,7 @@ async def produce_from_scripts(
     )
     await db.commit()
     failed = [x for x in results if not x["ok"]]
+    unqueued = dispatch_ack.get("queued") is False
     return {
         "production_ids": production_ids,
         "results": results,
@@ -16332,6 +17091,13 @@ async def produce_from_scripts(
         "message": (
             f"已投出 {len(production_ids)} 个脚本（每个出 {board_total} 版）——豆包出片约 25 分钟，成片回到成片墙"
             + (f"；{len(failed)} 个没投成（看逐条原因）" if failed else "")
+            # 投板被降级时必须在这句话里说出来，否则界面只报「已投出」，人等到明天也等不到片
+            + (
+                f"；但这一枪没投上板：{(dispatch_ack.get('error') or '投板口拒绝')[:120]}"
+                "——单子已建好（状态待投），配好后台板凭据后到「生产与投板」那屏点「投去 AI 出片」补投，"
+                "或导出 payload 人工投板再回写"
+                if unqueued else ""
+            )
         ),
     }
 
@@ -16523,6 +17289,64 @@ async def retire_script(
         )
         await db.commit()
     return {"ok": True, "id": str(row.id), "state": SCRIPT_RETIRED}
+
+
+@router.post("/assets/scripts/retire")
+async def retire_scripts_batch(
+    data: ScriptIdsRequest,
+    current_user: Annotated[User, Depends(require_roles(*_PROD_ROLES))],
+    db: AsyncSession = Depends(get_db),
+):
+    """批量下架脚本（软删）。批 AB-2（11-25 用户「素材库增加批量删除」）。
+
+    与单条 `DELETE /assets/scripts/{id}` 同一颗内核：只置 `state=retired`，**不硬删**
+    ——被生产单引用过的脚本硬删会把出处链断掉；幂等——已下架的算成，带 `already`。
+    口径跟 approve/submit 一个样：**HTTP 200 ＋ 逐条 ok/error**，别人的脚本逐条点名
+    （admin 可代删，审计里 `admin_edit` 留痕），界面必须把没成的条数念出来。
+    上限沿用 `_SCRIPT_BATCH_MAX`（300，与送审/过审/审核台同口径）。
+    """
+    if not data.script_ids:
+        raise HTTPException(status_code=400, detail="请点名要下架的脚本（script_ids 为空）")
+    if len(data.script_ids) > _SCRIPT_BATCH_MAX:
+        raise HTTPException(
+            status_code=400, detail=f"一次最多下架 {_SCRIPT_BATCH_MAX} 条（当前 {len(data.script_ids)}）——分批来"
+        )
+    found = await _load_scripts(db, data.script_ids)
+    results: List[dict] = []
+    retired = 0
+    for raw in dict.fromkeys(data.script_ids):
+        row = found.get(str(_as_uuid(raw, "script_id")))
+        if row is None:
+            results.append({"script_id": str(raw), "ok": False, "error": "这条脚本不在库里（可能已被删除）"})
+            continue
+        try:
+            admin_edit = _assert_script_owner(row, current_user)
+        except HTTPException as exc:
+            results.append({"script_id": str(row.id), "ok": False, "code": row.name, "error": exc.detail})
+            continue
+        if row.state == SCRIPT_RETIRED:
+            results.append({"script_id": str(row.id), "ok": True, "code": row.name, "already": True})
+            continue
+        before = {"state": row.state}
+        row.state = SCRIPT_RETIRED
+        retired += 1
+        await _write_audit(
+            db,
+            action="asset.script.retire",
+            operator=current_user,
+            target_type="asset_script",
+            target_id=str(row.id),
+            before=before,
+            after={"state": SCRIPT_RETIRED, "name": row.name, "admin_edit": admin_edit or None, "batch": True},
+        )
+        results.append({"script_id": str(row.id), "ok": True, "code": row.name})
+    await db.commit()
+    failed = sum(1 for r in results if not r["ok"])
+    return {
+        "results": results,
+        "message": f"批量下架：下架 {retired} 条"
+        + (f"，未成 {failed} 条（看逐条原因）" if failed else ""),
+    }
 
 
 @router.post("/assets/scripts/{script_id}/finalize")

@@ -419,7 +419,16 @@ const SUBTITLE_MASK_PRESETS = [
       render: (m: string, t: SliceTask) => {
         const help = SLICE_MODE_HELP[m];
         const label = help?.label || m || '-';
-        const tip = help ? `${help.desc}\n\n${buildSliceConfigTooltip(t, label)}` : buildSliceConfigTooltip(t, label);
+        // buildSliceConfigTooltip 返回 React 节点，用模板串拼接会被 stringify 成
+        // "[object Object]"（11-30 现网悬浮实帧抓到），必须先渲染节点再叠说明。
+        const tip = help ? (
+          <div>
+            <div style={{ whiteSpace: 'pre-wrap', marginBottom: 8 }}>{help.desc}</div>
+            {buildSliceConfigTooltip(t, label)}
+          </div>
+        ) : (
+          buildSliceConfigTooltip(t, label)
+        );
         return (
           // 同 EpisodeDetail：放宽 Tooltip 宽度上限，否则 520px 的配置排版被压成 250px
           <Tooltip title={tip} overlayStyle={{ maxWidth: 560 }} mouseEnterDelay={0.25}>

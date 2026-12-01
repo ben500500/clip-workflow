@@ -264,6 +264,8 @@ export interface AssetSummary {
   word_count: number | null;
   /** 模型标注的推荐条：审核页默认只批量放推荐条，防橡皮章式全过 */
   is_recommended: boolean;
+  /** 批 X：脚本送审造的「壳」候选行（审核台打「脚本稿」标，过审走轻量口径） */
+  is_shell?: boolean;
   /** 一致性校验（文案实体能否在反推文案稿里命中）：null=未校验 */
   consistency_ok: boolean | null;
   consistency_note: string | null;
@@ -465,6 +467,8 @@ export interface AssetOutput {
   asset_title?: string | null;
   /** A′：投产人显示名（拼接产物 production_id NULL＝公共） */
   owner_name?: string | null;
+  /** 批 AA：投产人用户 id（公共拼接产物＝null）；墙「上传人」下拉候选用它 */
+  owner_id?: string | null;
   hook_code: string | null;
   /** 产物首帧直链（1 小时过期）；没帧 = null，卡片画「没有预览图」占位 */
   thumb_url: string | null;
@@ -839,6 +843,57 @@ export interface AssetOutputsAwaiting {
   last_output_at: string | null;
 }
 
+/** 投出去、豆包还没回片的单子（`GET /api/assets/outputs/inflight`，批 V 需求②）。
+ *  墙上的灰占位卡用它：一线在「看成片」这一屏要能看出「这条已经在豆包那边跑」，
+ *  而不是把「还没出片」误读成「系统没记上」。数据全来自本库生产单行，0 后台请求、0 花费。 */
+export interface AssetInflightOutput {
+  production_id: string;
+  /** generating=还在跑（含超时未回）/ failed=板面或人工判了失败（只报不判，重投走生产单面板） */
+  bucket: 'generating' | 'failed';
+  /** queued=刚投上板 / running=板面已在出片 / failed=失败（也可能带人工回写的 tid） */
+  status: string;
+  hook_code: string | null;
+  asset_id: string;
+  asset_code: string | null;
+  asset_title: string | null;
+  batch_id: string | null;
+  batch_code: string | null;
+  owner_name: string | null;
+  board_tid: string | null;
+  /** 板面上的任务名＝推荐标题第 1 条，一线认这条最直观 */
+  board_name: string | null;
+  /** 同一条提示词要几版（板上 total） */
+  board_total: number;
+  board_date: string | null;
+  /** 板面行状态原词（waiting/running/succ/fail，多版会拼成「waiting/running」） */
+  board_last_status: string | null;
+  board_last_check_at: string | null;
+  attempts: number;
+  dispatched_at: string | null;
+  /** 投出去多少分钟了（后端按 UTC 算，避开浏览器时钟差） */
+  minutes_since_dispatch: number | null;
+  created_at: string | null;
+  /** 只有 bucket=failed 才给：失败成因原文 */
+  error: string | null;
+  failed_at: string | null;
+  minutes_since_failed: number | null;
+}
+
+export interface AssetInflightResult {
+  owner: string;
+  /** 在途张数（＝inflight_total，老字段名留着） */
+  total: number;
+  inflight_total: number;
+  /** 全部失败数（含窗口外的老账） */
+  failed_total: number;
+  /** 窗口外、只报数不摆卡的失败张数 */
+  failed_older: number;
+  failed_window_hours: number;
+  /** 超过这个分钟数还没回＝轮询窗口已过，卡上改口「比平时久，去看生产单」 */
+  slow_after_minutes: number;
+  items: AssetInflightOutput[];
+}
+
 /** 换皮扇出的实时预览（`POST /assets/prompt-elements/fanout-preview`，0 元不落库）。
  *  与开单同一个引擎（expand_matrix＋compose_variants），所以这里看到的换词结果
  *  就是开出去的单会带的那份（编号那一步的替换除外，投板前 ④ 还能改）。 */
@@ -1168,6 +1223,12 @@ export interface AssetListParams {
 export interface AssetSummaryListParams {
   /** 逗号分隔的多状态（11-09 起后端支持）：`approved,passed_edited` 一次拿全「能投产的」 */
   audit_status?: AuditStatus | string;
+  /**
+   * 批 X（文案打通）：带上脚本送审造的「壳」候选行。默认（不传）＝藏壳——
+   * 挑选器/开单屏绝不能看见壳（对它做展开＝把一篇脚本当文案展开，白烧钩子号）；
+   * **审核台显式传 true**：极简送审的稿子必须在 ③ 能被看到并审得了。
+   */
+  include_carriers?: boolean;
   asset_id?: string;
   /**
    * 批 M（11-09）：一次按多条素材取文案（逗号分隔，后端上限 300 个）。
@@ -1254,6 +1315,8 @@ export interface AssetOutputListParams {
   qc_status?: string;
   /** A′：owner=me 只看自己的链路（查询偏好，写口不受影响）；all/缺省＝全量 */
   owner?: "me" | "all";
+  /** 批 AA：按投产人点名（用户 id）。拼接公共产物不冒充任何人，点名时不出 */
+  owner_id?: string;
 }
 
 // ──────────────────────────────────────────────
@@ -1454,6 +1517,45 @@ export interface AssetImageNote {
   notes: string[];
 }
 
+/**
+ * 角色卡库的一行（11-25 批 W：图片不再当素材入库）。
+ * `preview_url` 是当场签的直链（1 小时过期），挑卡器/抽屉直接当缩略图用。
+ */
+export interface AssetCard {
+  id: string;
+  code: string;
+  name: string;
+  file_name: string | null;
+  file_key: string | null;
+  file_size: number | null;
+  resolution: string | null;
+  aspect: {
+    width: number | null;
+    height: number | null;
+    ratio: string | null;
+    orientation: 'portrait' | 'landscape' | 'square' | null;
+  };
+  note: string | null;
+  owner_id: string | null;
+  preview_url: string | null;
+  created_at: string;
+}
+
+export interface AssetCardsResponse {
+  items: AssetCard[];
+  total: number;
+  page: number;
+  page_size: number;
+}
+
+/** POST /assets/cards —— 上传角色卡（11-25 批 W 起唯一的图片入库口） */
+export interface AssetCardsUploadResponse {
+  items: AssetCard[];
+  failed: AssetUploadFailure[];
+  image_notes: AssetImageNote[];
+  message: string;
+}
+
 /** POST /assets/upload/batch 与 POST /assets/upload/retry 同形 */
 export interface AssetUploadResponse {
   /** 一个都没成功且批次是本次新建 → 回滚不留孤儿行，此时为 null */
@@ -1464,8 +1566,6 @@ export interface AssetUploadResponse {
   /** 失败文件名清单，供一键走 /assets/upload/retry 补投 */
   failed_files: string[];
   budget: AssetImportBudget | null;
-  /** 批 G：要留意的图片逐张列（没提醒时是空数组，不是 null） */
-  image_notes: AssetImageNote[];
   message: string;
 }
 
@@ -2768,7 +2868,7 @@ const MODEL_WAIT_TIMEOUT = 960000;
 // 这里的「脚本」＝直接投给豆包的成品提示词，**不是**钩子文案（不展开、不过 ≤80 字形态闸）。
 
 export type AssetScriptState = 'draft' | 'ready' | 'retired';
-export type AssetScriptSourceKind = 'manual' | 'upload' | 'reverse';
+export type AssetScriptSourceKind = 'manual' | 'upload' | 'reverse' | 'mirror';
 
 export interface AssetScript {
   id: string;
@@ -2828,6 +2928,8 @@ export interface AssetScriptListParams {
    * 批 T：收藏列就是把别人的脚本挪进 `me` 的那只手。
    */
   owner?: 'me' | 'all';
+  /** 批 AA：按上传人点名（用户 id）；给了它 owner 让位，且收藏不算归属 */
+  owner_id?: string;
   /** 逗号多值；不传＝在用的（库稿＋可投稿） */
   state?: string;
   category_id?: string;
@@ -2951,6 +3053,22 @@ export const assetApi = {
       },
     }) as Promise<AssetUploadResponse>;
   },
+
+  /** 角色卡库（11-25 批 W：图片不再当素材入库，这里成了唯一的图片入口） */
+  listCards: (params?: { q?: string; page?: number; page_size?: number }) =>
+    client.get('/assets/cards', { params }) as Promise<AssetCardsResponse>,
+  uploadCards: (files: File[]) => {
+    const form = new FormData();
+    files.forEach((f) => form.append('files', f));
+    return client.post('/assets/cards', form, {
+      headers: { 'Content-Type': 'multipart/form-data' },
+      timeout: UPLOAD_TIMEOUT,
+    }) as Promise<AssetCardsUploadResponse>;
+  },
+  updateCard: (id: string, data: { name?: string; note?: string }) =>
+    client.patch(`/assets/cards/${id}`, data) as Promise<AssetCard>,
+  deleteCard: (id: string) =>
+    client.delete(`/assets/cards/${id}`) as Promise<{ ok: boolean; code: string }>,
 
   // 成稿配对导入（11-09）：原片 + 人工稿 + 钩子文案 + 豆包提示词一次进四个槽位，0 模型费。
   // ⚠️ `files` 只投清单引用到的那些文件：后端按 basename 一一对应，两边任一侧重名都会
@@ -3185,10 +3303,29 @@ export const assetApi = {
 
   // 成片墙两级视图第一级：按素材（钩子）或按批次聚合的组清单（每组带成片数/最近回收/最新缩略图）
   // awaiting＝空态要说真话用的三个数（11-10）：投板在途／只建单没投／最近回收时间
-  listOutputGroups: (params?: { group_by?: 'asset' | 'batch'; batch_id?: string; kind?: string; qc_status?: string; owner?: 'me' | 'all'; limit?: number }) =>
+  listOutputGroups: (params?: { group_by?: 'asset' | 'batch'; batch_id?: string; kind?: string; qc_status?: string; owner?: 'me' | 'all'; owner_id?: string; limit?: number }) =>
     client.get('/assets/outputs/groups', {
       params,
     }) as Promise<{ group_by: string; groups: AssetOutputGroup[]; awaiting?: AssetOutputsAwaiting }>,
+
+  // 批 V 需求②：投出去还没回片的单子（成片墙的灰占位卡用）。轻量口：单表查询＋两把小映射，
+  // 不 presign、不打企微后台，所以敢每 20 秒轮一次；在途清零后前端自动停轮。
+  listInflightOutputs: (params?: { batch_id?: string; owner?: 'me' | 'all'; owner_id?: string; limit?: number }) =>
+    client.get('/assets/outputs/inflight', { params }) as Promise<AssetInflightResult>,
+
+  // 批 Y（11-25 用户口径「成片墙没有删除功能，比如超时生成的豆包素材无法删掉」）：
+  // 在途单人工删单——只吃 queued/running，删后进 cancelled：不再占在途、导出/回写/
+  // 交付全被既有闸挡掉（豆包之后真回片也挂不上来），账留审计。
+  cancelProduction: (productionId: string) =>
+    client.post(`/assets/productions/${productionId}/cancel`) as Promise<{
+      ok: boolean; id: string; status: string; error: string;
+    }>,
+
+  // 成片彻底删除：台账行＋MinIO 文件一起走（文件删不净只报数，不拦删行）。
+  deleteOutputs: (ids: string[], reason?: string) =>
+    client.post('/assets/outputs/delete', { ids, reason }) as Promise<{
+      deleted: number; ids: string[]; files_failed: string[]; invalid: string[]; not_found: string[];
+    }>,
 
   // 换皮扇出的实时预览（11-10 用户口径「选了元素但看不到正文被替换的地方」）：
   // 0 元、不落库、不占号；与开单同一个引擎，所以配对不齐/超上限的 400 话术也是一条
@@ -3407,6 +3544,16 @@ export const assetApi = {
   /** 下架（软删，state=retired）——被生产单引用过的脚本不硬删，出处链才查得回 */
   retireScript: (scriptId: string) =>
     client.delete(`/assets/scripts/${scriptId}`) as Promise<{ ok: boolean; id: string; state: string }>,
+
+  /**
+   * 批量下架（批 AB-2，11-25「素材库增加批量删除」）。与单条同内核：软删、幂等、
+   * 逐条 ok/error——别人的脚本删不动会在 results 里点名，HTTP 200 ≠ 全删完。
+   */
+  retireScripts: (scriptIds: string[]) =>
+    client.post('/assets/scripts/retire', { script_ids: scriptIds }) as Promise<{
+      results: AssetScriptVerdictItem[];
+      message: string;
+    }>,
 
   /**
    * 收藏／取消收藏（11-24 素材隔离）。用户这条原话是「仅看自己……也可以在已有的

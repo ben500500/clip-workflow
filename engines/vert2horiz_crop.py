@@ -49,6 +49,7 @@ from pathlib import Path
 import argparse
 import sys
 import tempfile
+import time
 import os
 
 # 人脸框顶部上方需额外预留的头部空间（头发/前额），占人脸框高度的比例。
@@ -82,6 +83,129 @@ FACE_MARGIN_DEFAULT = 0.30
 # 每次重定位限速为每帧最多移动该像素数，让裁切窗平滑平移（约 5px/帧@30fps≈150px/s）。
 # 可经 apply_dynamic_crop 的 ease_px_per_frame 参数覆盖；越小越平滑、跟随越滞后。
 DYNAMIC_EASE_PX_PER_FRAME = 5
+
+# ---------------------------------------------------------------------------
+# worker 心跳（长阶段必须发，否则任务会被看门狗误杀）
+#
+# slice-worker 靠引擎 stdout 判断任务还活不活着，只认三种前缀行
+# （slice-worker/task_executor.go parseEngineLine）：
+#     PROGRESS:<百分比>   → 覆盖数字进度
+#     STAGE:<阶段文案>    → 只更新阶段文案，数字进度保持原值
+#     OUTPUT:<文件>:<时长> → 登记成品
+# 其它行（包括本模块原来的裸文本「分析进度: N/M」）直接丢弃，不会走到
+# worker.go 的 emitProgress → RunningTask.LastProgress 不刷新 →
+# stuckTaskLoop 按 worker.json 的 stuck_task_minutes（现网 30 分钟）判定卡死，
+# 强杀重投；max_retries=2 耗尽后任务判 failed。
+# ⇒ 竖转横的两个整片级长阶段（逐帧人脸分析 ≈ 源时长/20、ffmpeg 重编码）
+#   只要单段超过 30 分钟就会被误杀，必须发前缀心跳。2026-11-30 实测：
+#   21 分钟竖屏源分析段 31 分钟无心跳 → 两次被 kill 重投。
+#
+# 心跳只用 STAGE，不用 PROGRESS：数字进度归 slice.py 的切片主循环
+# （按已完成分片数计算）所有，预处理阶段报百分比会让进度条来回跳。
+# ---------------------------------------------------------------------------
+HB_MIN_INTERVAL_S = 15.0   # 心跳最小间隔（秒），避免长视频刷屏
+HB_MAX_RATIO = 0.99        # 心跳里最多报到 99%，100% 留给真完成
+
+
+def emit_heartbeat(text):
+    """发一条 worker 认得的阶段心跳行。"""
+    print(f"STAGE:{text}", flush=True)
+
+
+class Heartbeat:
+    """节流心跳发报器。
+
+    刻意不做「定时无条件发」：那样 ffmpeg 或解码真卡死时心跳照发，
+    stuckTaskLoop 的防挂起保护就形同废掉。调用方只在观察到推进
+    （帧号前进 / ffmpeg out_time 前进）时 beat。
+    """
+
+    def __init__(self, label):
+        self.label = label
+        self.started = time.time()
+        self._last = 0.0
+
+    def beat(self, ratio=None, force=False):
+        """ratio: 0.0-1.0 的阶段完成比（None 则只报已耗时）。"""
+        now = time.time()
+        if not force and now - self._last < HB_MIN_INTERVAL_S:
+            return False
+        self._last = now
+        elapsed = int(now - self.started)
+        el = f"{elapsed // 60}分{elapsed % 60:02d}秒"
+        if ratio is None:
+            emit_heartbeat(f"{self.label}（已 {el}）")
+        else:
+            pct = max(0, min(int(HB_MAX_RATIO * 100), int(ratio * 100)))
+            emit_heartbeat(f"{self.label} {pct}%（已 {el}）")
+        return True
+
+
+def duration_seconds(video_path):
+    """源视频总时长（秒）；拿不到返回 0.0，心跳退化为只报耗时。"""
+    try:
+        _w, _h, fps, total = get_video_info(video_path)
+    except Exception:
+        return 0.0
+    if not fps or fps <= 0 or total <= 0:
+        return 0.0
+    return total / float(fps)
+
+
+def run_ffmpeg_with_heartbeat(cmd, label):
+    """跑 ffmpeg，把它自己的进度换算成 worker 心跳。
+
+    原来的 `subprocess.run(cmd, check=True)` 在整段重编码期间不往 stdout 写
+    任何东西，长素材必然超过 stuck_task_minutes 被误杀。这里插入
+    `-progress pipe:1`，读 ffmpeg 吐的 key=value 块，仅在 out_time 真的前进时
+    按 HB_MIN_INTERVAL_S 节流发 STAGE 心跳；out_time 不前进（真卡死）就不发，
+    保留看门狗该杀的能力。stderr 维持原样继承，报错照旧可见。
+    """
+    if cmd[:1] != ["ffmpeg"]:
+        cmd = ["ffmpeg"] + list(cmd)
+    # 全局选项紧跟程序名，避免落到输出文件之后被当成输出选项。
+    # 2026-12-01 F171 配套（引擎侧自保，不依赖 worker 版本）：
+    #   -nostats     关掉 ffmpeg 用 \r 刷新的进度行。worker 侧旧版按 \n 分行读
+    #                stderr，攒够 64KB 就抛 ErrTooLong 停止排空 → 管道写满把
+    #                ffmpeg 憋停（编码开始约 4~5 分钟），心跳断供后被看门狗误杀。
+    #                进度已由 -progress pipe:1 提供，stats 纯属噪音与风险源。
+    #   -hide_banner 省掉每次调用 ~1.5KB 的版本横幅。
+    #   -nostdin     明确不读 stdin，避免继承的终端/管道把子进程挂住。
+    # 实测（ffmpeg 6.1 / 9.0 一致）：加这三个全局参数后 -progress 仍正常吐
+    # out_time_us，stderr 只剩少量日志，长编码不再填满管道。
+    full = [cmd[0], "-nostdin", "-hide_banner", "-nostats", "-progress", "pipe:1"] + cmd[1:]
+
+    total = duration_seconds(cmd[cmd.index("-i") + 1]) if "-i" in cmd else 0.0
+    hb = Heartbeat(label)
+    pos_us = 0
+
+    proc = subprocess.Popen(full, stdout=subprocess.PIPE, stderr=None,
+                            text=True, bufsize=1)
+    try:
+        while True:
+            line = proc.stdout.readline()
+            if not line:
+                break
+            line = line.strip()
+            # out_time_ms 历史上是微秒（与 out_time_us 同值），两个键都按微秒处理
+            if line.startswith(("out_time_us=", "out_time_ms=")):
+                try:
+                    val = int(line.split("=", 1)[1])
+                except ValueError:
+                    continue
+                if val > pos_us:
+                    pos_us = val
+                    ratio = min(HB_MAX_RATIO, (pos_us / 1e6) / total) if total > 0 else None
+                    hb.beat(ratio)
+            elif line.startswith("progress=end"):
+                hb.beat(HB_MAX_RATIO, force=True)
+    finally:
+        proc.stdout.close()
+
+    rc = proc.wait()
+    if rc != 0:
+        raise subprocess.CalledProcessError(rc, full)
+    return rc
 
 
 def get_video_info(path):
@@ -187,10 +311,15 @@ def sample_avg_face(detector, video_path, src_w, src_h, max_frames=FIXED_SAMPLE_
     step = max(1, total // max_frames)
     bboxes = []
     idx = 0
+    # 顺序解码整片只为抽 max_frames 帧：20 分钟源实测 5-15 分钟全程无输出，
+    # 同样会撞上 worker 的 30 分钟看门狗（F171 同类隐患）。逐帧读成功算一次
+    # 推进，由 Heartbeat 按 HB_MIN_INTERVAL_S 节流发 STAGE。
+    hb = Heartbeat("固定裁切人脸抽样")
     while True:
         ret, frame = cap.read()
         if not ret:
             break
+        hb.beat(min(HB_MAX_RATIO, idx / total))
         if idx % step == 0:
             faces = detector.detect(frame)
             main = pick_main_face(faces)
@@ -310,6 +439,8 @@ def analyze_faces(video_path, detect_interval=2, smooth_window=15, detector=None
         positions: [主体人脸中心 (cx, cy)] 每帧一个（兼容旧接口）
     """
     print("开始人脸分析...")
+    hb = Heartbeat("竖转横人脸分析中")
+    emit_heartbeat("竖转横人脸分析开始")
 
     if detector is None:
         detector = FaceDetector()
@@ -353,15 +484,20 @@ def analyze_faces(video_path, detect_interval=2, smooth_window=15, detector=None
         frame_idx += 1
 
         # 进度显示
+        # 裸文本 print 不进 worker 的心跳通道（只认 STAGE:/PROGRESS:/OUTPUT:），
+        # 21 分钟级源这一段 30+ 分钟无心跳会被 stuckTaskLoop 误杀重投，
+        # 所以每 100 帧同时发一条 STAGE 心跳（Heartbeat 内部按 15s 节流）。
         if frame_idx % 100 == 0:
             progress = frame_idx / total_frames * 100
             print(f"  分析进度: {frame_idx}/{total_frames} ({progress:.1f}%)")
+            hb.beat(progress / 100.0)
 
     cap.release()
     print(f"  分析完成: {len(positions)} 帧")
 
     # 平滑处理
     print("平滑处理中...")
+    emit_heartbeat("竖转横人脸分析完成，轨迹平滑中")
     faces = smooth_face_boxes(faces, window=smooth_window)
 
     return faces, positions
@@ -577,7 +713,8 @@ def apply_fixed_crop(video_path, output_path, crop_params, output_size="1280x720
     ]
 
     print(f"执行 FFmpeg...")
-    subprocess.run(cmd, check=True)
+    # 整片重编码同样是长阶段，走带心跳的 runner（原 subprocess.run 静默 >30 分钟即被误杀）
+    run_ffmpeg_with_heartbeat(cmd, "竖转横固定裁切编码中")
     print(f"输出: {output_path}")
 
 
@@ -650,7 +787,10 @@ def apply_dynamic_crop(video_path, output_path, crop_params, fps, output_size="1
         ]
 
         print(f"执行 FFmpeg（动态裁切）...")
-        subprocess.run(cmd, check=True)
+        # 整片重编码（preset medium + libx264）在 20 分钟级源上单段就能超过
+        # stuck_task_minutes，必须用带心跳的 runner；sendcmd 时间轴以 fps 换算，
+        # 这里让 runner 自己按源时长算比例。
+        run_ffmpeg_with_heartbeat(cmd, "竖转横动态裁切编码中")
         print(f"输出: {output_path}")
 
     finally:

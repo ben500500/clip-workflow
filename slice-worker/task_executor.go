@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bufio"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -349,33 +348,40 @@ func (te *TaskExecutor) ExecuteTask(ctx context.Context, task *SliceTask, source
 		return nil, fmt.Errorf("启动命令失败: %w", err)
 	}
 
-	// 并行读取 stdout / stderr，避免管道阻塞
-	outputs := make(chan string, 64)
-	errCh := make(chan error, 2)
-	// 环形缓冲：保留引擎 stderr 最近 N 行，失败时拼进错误消息方便排查根因
+	// 并行读取 stdout / stderr，避免管道阻塞。
+	// 2026-12-01 F171：两侧一律走 drainEngineStream（\n 与 \r 都算换行、超长切段、
+	// 永不中断排空），不再用 bufio.Scanner——默认 ScanLines 遇到 ffmpeg 整段编码
+	// 只有 \r 刷新的 stderr 时会攒出 >64KB 的 token 抛 ErrTooLong，读取协程静默退出，
+	// 管道随后写满把 ffmpeg 憋停，心跳断供 → 被 stuckTaskLoop 当卡死杀掉。
+	outputs := make(chan string, 256)
+	// 环形缓冲：保留引擎 stderr 最近 N 行（已剔除 ffmpeg 进度刷新行），
+	// 失败时拼进错误消息方便排查根因
 	const stderrBufLines = 60
 	stderrBuf := make([]string, 0, stderrBufLines)
+	// ffmpeg 最后一条进度刷新行（frame=/time=/speed=）：停摆类故障最直接的线索
+	var lastStats string
 	var stderrMu sync.Mutex
 	go func() {
-		scanner := bufio.NewScanner(stdout)
-		for scanner.Scan() {
-			outputs <- scanner.Text()
-		}
-		if err := scanner.Err(); err != nil {
-			errCh <- err
-		}
+		drainEngineStream(stdout, func(line string) {
+			outputs <- line
+		})
 		close(outputs)
 	}()
 	go func() {
 		// 透传 Python 引擎 stderr 到 worker 日志（带 [engine] 前缀），
 		// 方便排查打码/检测等引擎内部诊断；行首 taskID 便于多任务并发时定位。
-		scanner := bufio.NewScanner(stderr)
 		taskIDShort := task.TaskID
 		if len(taskIDShort) > 8 {
 			taskIDShort = taskIDShort[:8]
 		}
-		for scanner.Scan() {
-			line := scanner.Text()
+		drainEngineStream(stderr, func(line string) {
+			if isFFmpegStats(line) {
+				// 每 ~0.5 秒一条，不刷日志，只留最新一条给失败信息
+				stderrMu.Lock()
+				lastStats = line
+				stderrMu.Unlock()
+				return
+			}
 			fmt.Printf("[engine] %s %s\n", taskIDShort, line)
 			// 环形缓冲：满了丢弃最旧
 			stderrMu.Lock()
@@ -385,7 +391,7 @@ func (te *TaskExecutor) ExecuteTask(ctx context.Context, task *SliceTask, source
 			}
 			stderrBuf = append(stderrBuf, line)
 			stderrMu.Unlock()
-		}
+		})
 	}()
 
 	// 解析引擎输出
@@ -418,7 +424,13 @@ func (te *TaskExecutor) ExecuteTask(ctx context.Context, task *SliceTask, source
 		// 引擎失败：把 stderr 最近内容拼进错误消息，便于定位打码/检测/ffmpeg 失败根因
 		stderrMu.Lock()
 		engineErrTail := strings.Join(stderrBuf, "\n")
+		ffmpegLastStats := lastStats
 		stderrMu.Unlock()
+		// ffmpeg 进度刷新行不进环形缓冲（否则会把真正的报错挤出 60 行窗口），
+		// 单独附在末尾：长任务停摆时「停在哪个时间点」是最关键的一条线索。
+		if ffmpegLastStats != "" {
+			engineErrTail = strings.TrimRight(engineErrTail, "\n") + "\n[frame] " + ffmpegLastStats
+		}
 		if engineErrTail != "" {
 			if len(engineErrTail) > 3000 {
 				engineErrTail = "...[截断]...\n" + engineErrTail[len(engineErrTail)-3000:]

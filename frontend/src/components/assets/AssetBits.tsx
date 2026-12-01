@@ -92,15 +92,6 @@ export const AssetStatusTag: React.FC<{ status: AssetStatus }> = ({ status }) =>
 );
 
 /**
- * 批 G：这行素材是不是图片（角色卡）。
- * 只看 `media_kind` 这一列，**不许拿扩展名判**——后端把扩展名分流收在入库那一次，
- * 之后所有环节都读这一列；前端再按扩展名判一次就是第七处口径。
- */
-export const isImageAsset = (
-  a: { media_kind?: AssetMediaKind | null } | null | undefined,
-): boolean => a?.media_kind === 'image';
-
-/**
  * 画幅短标签（挑卡列表 / 素材行用；投产响应里的整句 hint 后端已经写好，直接用那条）。
  * `ratio/orientation` 一律取后端算好的值，这里**只做显示措辞**：
  * 「成片画幅由角色卡宽高比决定」是实测口径，前端另拼一张比例表日后必打架。
@@ -120,20 +111,8 @@ export const aspectShortText = (aspect?: AssetImageAspect | null): string => {
   }
 };
 
-/** 批 G：视频 / 图片（角色卡）标记，列表与详情共用 */
-export const MediaKindTag: React.FC<{ asset: AssetItem }> = ({ asset }) =>
-  isImageAsset(asset) ? (
-    <Tooltip
-      title={
-        `图片素材：只作生产输入（投产时当角色卡带上），不参与读视频、出文案、拼接，也不计费。` +
-        `画幅：${aspectShortText(asset.aspect)}——成片画幅跟卡走，横版的卡会出横屏。`
-      }
-    >
-      <Tag color="purple">角色卡</Tag>
-    </Tooltip>
-  ) : (
-    <Tag>视频</Tag>
-  );
+/** 素材类型标记。11-25 批 W 起库里只有视频（角色卡进了卡库），留一个常量标记位 */
+export const MediaKindTag: React.FC<{ asset: AssetItem }> = () => <Tag>视频</Tag>;
 
 /**
  * 11-09 用户拍板：横屏原片**全部收进来、界面上要标横屏**，而且「豆包生产的时候
@@ -187,6 +166,27 @@ const PRODUCTION_COLOR: Record<ProductionState, string> = {
 export const ProductionStateTag: React.FC<{ status: ProductionState }> = ({ status }) => (
   <Tag color={PRODUCTION_COLOR[status] || 'default'}>{PRODUCTION_STATE_LABELS[status] || status}</Tag>
 );
+
+/**
+ * 板面行状态原词 → 人话（批 L 建在生产单面板里，批 V 提到 AssetBits 共用）。
+ * 为什么只能有一份：投板进度在**生产单面板**和**成片墙占位卡**两处出现，各写一套的话，
+ * 同一个 tid 在一处显示「出片中」、另一处显示「running」，一线就只能猜哪个是真的。
+ * 多版单（`board_total>1`）后端会拼成「waiting/running」这样的串，所以按 `/` 拆开逐词翻。
+ */
+export const BOARD_ROW_STATUS_TEXT: Record<string, string> = {
+  waiting: '排队中',
+  running: '出片中',
+  succ: '已出片',
+  fail: '板面失败',
+};
+
+export const boardStatusText = (raw: string | null): string | null => {
+  if (!raw) return null;
+  return raw
+    .split('/')
+    .map((s) => BOARD_ROW_STATUS_TEXT[s.trim()] || s.trim())
+    .join('·');
+};
 
 /**
  * 闸门结论一行话：blocked / need_approval / ok。

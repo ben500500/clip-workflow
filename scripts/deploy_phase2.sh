@@ -68,7 +68,11 @@ if [ "$DRY_RUN" = "1" ]; then
   for s in "${SVC_LIST[@]}"; do
     case "${SVC_IMAGE[$s]}" in
       clip-backend*)    echo "    $s: docker run --rm --entrypoint python3 ${SVC_IMAGE[$s]} -c 'import app.main'" ;;
-      clip-slice-worker*) echo "    $s: docker run --rm --entrypoint /bin/sh ${SVC_IMAGE[$s]} -c 'test -f /app/engines/slice.py && test -x /app/slice-worker'" ;;
+      clip-slice-worker*) echo "    $s: docker run --rm --entrypoint /bin/sh ${SVC_IMAGE[$s]} -c 'test -f /app/engines/slice.py && test -x /app/slice-worker'"
+                          echo "    $s: 镜像内引擎冒烟（同镜像只做一次）"
+                          echo "        - python3 /app/engines/tests/test_vert2horiz_entry_smoke.py   # 必须 exit 0"
+                          echo "        - python3 /app/engines/tests/test_slice_ffmpeg_heartbeat.py   # exit 0 通过 / 3 跳过(缺 ffmpeg) / 其它失败"
+                          echo "        - python3 /app/engines/tests/test_output_tier_v2h_guard.py    # 必须 exit 0（纯函数，竖转横档位护栏）" ;;
       clip-frontend*)   echo "    $s: docker run --rm --entrypoint /bin/sh ${SVC_IMAGE[$s]} -c 'nginx -t'" ;;
       *)                echo "    $s: （无专属预检，仅镜像存在性检查）" ;;
     esac
@@ -82,6 +86,15 @@ if [ -e "$BUILD_LOCK_FILE" ] && command -v flock >/dev/null 2>&1; then
 fi
 exec 9>"$BUILD_LOCK_FILE"
 flock -w "$BUILD_LOCK_WAIT" 9 || die "等构建锁超时（${BUILD_LOCK_WAIT}s），可能有别的部署在跑"
+
+# ---------- SRE M5 前置：先记住「构建前」的镜像 id ----------
+# ⚠️ 必须在 docker compose build 之前取值。build 会把 repo:latest 重新指向新生成的
+#    镜像，之后再 `docker tag "$img"` 打出的「回滚锚点」指向的是刚构建的**新**镜像，
+#    等于根本没有回滚点（1130 实测：rollback-pre-1130-1840 与 latest 同一 image id）。
+declare -A PRE_IMAGE_ID
+for s in "${SVC_LIST[@]}"; do
+  PRE_IMAGE_ID["$s"]="$(docker image inspect --format '{{.Id}}' "${SVC_IMAGE[$s]}" 2>/dev/null || true)"
+done
 
 # ---------- 构建（同步执行，G2 判据直接看输出与镜像存在性） ----------
 log "开始构建（同步，输出同写 $LOG_FILE）..."
@@ -102,6 +115,66 @@ log "构建完成且 ${#SVC_LIST[@]} 个镜像全部就位"
 
 # ---------- 闸门 3（G3）：镜像内预检——任何容器被动之前 ----------
 PRE_FAIL=""
+
+# 引擎冒烟按镜像只跑一次：slice-worker 与 slice-worker-2 共用 clip-slice-worker:latest，
+# 重复跑同一份真编码用例没有额外信息量。
+declare -A SMOKE_DONE
+run_engine_smoke() {
+  local s="$1"
+  local img="$2"
+  local rc=0
+  if [ -n "${SMOKE_DONE[$img]:-}" ]; then
+    log "  - $s：镜像 $img 的引擎冒烟已跑过，跳过"
+    return 0
+  fi
+  SMOKE_DONE["$img"]=1
+
+  # 1) 竖转横入口冒烟：拦住 bd86eed 那一类「形参叫 cfg、函数体写 vert2horiz_cfg」的
+  #    NameError。无第三方依赖，任何情况都必须 exit 0——它是 1130 五个任务全灭的守门人。
+  docker run --rm --entrypoint python3 "$img" \
+    /app/engines/tests/test_vert2horiz_entry_smoke.py \
+    >"logs/smoke-entry-$s-$TS.log" 2>&1 || rc=$?
+  if [ "$rc" = "0" ]; then
+    log "  ✓ $s 竖转横入口冒烟通过"
+  else
+    PRE_FAIL="$PRE_FAIL $s"
+    log "  ✗ $s 竖转横入口冒烟失败（rc=$rc，logs/smoke-entry-$s-$TS.log）："
+    tail -8 "logs/smoke-entry-$s-$TS.log" >&2
+  fi
+
+  # 2) run_ffmpeg 心跳冒烟（F171 同类回归，含一次真 1080p 编码）。
+  #    rc=3 是「镜像里缺 ffmpeg/ffprobe」的主动跳过——**按跳过处理，绝不当通过**，
+  #    否则这道闸门就退化成没跑（本机 pytest 缺失导致假绿的教训）。
+  rc=0
+  docker run --rm --entrypoint python3 "$img" \
+    /app/engines/tests/test_slice_ffmpeg_heartbeat.py \
+    >"logs/smoke-hb-$s-$TS.log" 2>&1 || rc=$?
+  case "$rc" in
+    0) log "  ✓ $s run_ffmpeg 心跳冒烟通过" ;;
+    3) log "  ⚠️ $s 心跳冒烟被跳过（rc=3：镜像缺 ffmpeg/ffprobe）——不算通过，人工确认镜像" ;;
+    *)
+      PRE_FAIL="$PRE_FAIL $s"
+      log "  ✗ $s run_ffmpeg 心跳冒烟失败（rc=$rc，logs/smoke-hb-$s-$TS.log）："
+      tail -8 "logs/smoke-hb-$s-$TS.log" >&2
+      ;;
+  esac
+
+  # 3) 输出档位竖转横护栏（12-01 生产实测：tier=720p 把竖转横刚出的 1280x720
+  #    又压成 720x406）。纯函数、零第三方依赖，任何情况都必须 exit 0——
+  #    它和 1) 一样属于「不改业务逻辑的档位/文案行」，没用例就静默漏。
+  rc=0
+  docker run --rm --entrypoint python3 "$img" \
+    /app/engines/tests/test_output_tier_v2h_guard.py \
+    >"logs/smoke-tier-$s-$TS.log" 2>&1 || rc=$?
+  if [ "$rc" = "0" ]; then
+    log "  ✓ $s 输出档位护栏通过"
+  else
+    PRE_FAIL="$PRE_FAIL $s"
+    log "  ✗ $s 输出档位护栏失败（rc=$rc，logs/smoke-tier-$s-$TS.log）："
+    tail -12 "logs/smoke-tier-$s-$TS.log" >&2
+  fi
+}
+
 for s in "${SVC_LIST[@]}"; do
   img="${SVC_IMAGE[$s]}"
   case "$img" in
@@ -120,7 +193,8 @@ for s in "${SVC_LIST[@]}"; do
     clip-slice-worker*)
       log "预检 $s：engines/slice.py + 主程序存在性..."
       if docker run --rm --entrypoint /bin/sh "$img" -c "test -f /app/engines/slice.py && test -x /app/slice-worker" >/dev/null 2>&1; then
-        log "  ✓ $s"
+        log "  ✓ $s 文件就位"
+        run_engine_smoke "$s" "$img"
       else
         PRE_FAIL="$PRE_FAIL $s"
         log "  ✗ $s 镜像内引擎/主程序缺失"
@@ -148,13 +222,26 @@ for s in "${SVC_LIST[@]}"; do
 done
 [ -z "$PRE_FAIL" ] || die "预检失败：[$PRE_FAIL] —— 退出，未动任何容器"
 
-# ---------- SRE M5：recreate 前自动打回滚 tag（F105 手工止血动作固化）----------
+# ---------- SRE M5：recreate 前打回滚 tag（锚到**构建前**的镜像 id）----------
+# ⚠️ 两处历史坑（都在 1130 实测踩过）：
+#   1) SVC_IMAGE 的值形如 `repo:latest`，直接拼 `$img:rollback-…` 得到
+#      `repo:latest:rollback-…` 这种**双冒号非法引用**，docker tag 100% 失败；
+#      必须先把原 tag 摘掉（与 deploy_server.sh:733 同口径）。
+#   2) 锚点必须指向构建**前**的镜像：用 latest 这个名字在 build 之后打 tag，
+#      拿到的是新镜像本身（回滚等于回滚到自己要部署的东西）。故这里用
+#      构建前记录的 image id（PRE_IMAGE_ID）。
 for s in "${SVC_LIST[@]}"; do
   img="${SVC_IMAGE[$s]}"
-  if docker tag "$img" "$img:rollback-pre-$TS" 2>/dev/null; then
-    log "回滚锚点：$img:rollback-pre-$TS"
+  anchor="${img%:*}:rollback-pre-$TS"
+  base="${PRE_IMAGE_ID[$s]}"
+  if [ -z "$base" ]; then
+    log "⚠️ $s 构建前无镜像（首次构建），无回滚锚点可打"
+    continue
+  fi
+  if docker tag "$base" "$anchor" 2>/dev/null; then
+    log "回滚锚点：$anchor -> ${base:7:19}（构建前镜像）"
   else
-    log "⚠️ 回滚 tag 失败（继续部署）：$img"
+    log "⚠️ 回滚 tag 失败（继续部署）：$base → $anchor"
   fi
 done
 
@@ -167,3 +254,16 @@ for s in "${SVC_LIST[@]}"; do
   docker inspect --format '{{.State.Status}}' "$(docker compose ps -q "$s")" >/dev/null 2>&1 || true
 done
 log "✓ 后程部署完成：${SVC_LIST[*]}（日志 $LOG_FILE）"
+
+# ---------- 引擎节点保鲜（与 deploy_server.sh 4.55 同因）----------
+# 163 容器内引擎随重建变新，外部裸二进制节点（112）不会自动更新；需要显式推送。
+if printf '%s' "$SERVICES" | grep -q 'slice-worker'; then
+  if [ "${DRY_RUN:-0}" = "1" ]; then
+    log "[dry-run] 本次含 slice-worker → 部署后将推平节点引擎（scripts/push-engines-to-nodes.py）"
+  elif [ -n "${CLIP_PW:-}" ]; then
+    log "推平节点引擎版本..."
+    python3 scripts/push-engines-to-nodes.py || log "⚠️ 有节点引擎版本未收敛，见上表"
+  else
+    log "提示：本次含 slice-worker。设 CLIP_PW 后跑 python3 scripts/push-engines-to-nodes.py 可自动推平节点引擎，或在「工作节点」页点推送"
+  fi
+fi

@@ -3,12 +3,14 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 )
 
@@ -55,7 +57,7 @@ func (ft *FileTransfer) DownloadFile(ctx context.Context, url, destPath, taskID 
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("下载失败，HTTP状态: %d", resp.StatusCode)
+		return &downloadHTTPError{Status: resp.StatusCode}
 	}
 
 	// 创建目标文件
@@ -187,6 +189,101 @@ func (ft *FileTransfer) UploadFileWithProgress(ctx context.Context, filePath, up
 	}
 
 	return nil
+}
+
+// downloadHTTPError 携带 HTTP 状态码的下载错误。
+//
+// 为什么要带状态码而不是只拼字符串：F172 需要区分「预签名过期（403）」和
+// 「网络断了 / 文件不存在」——只有 403 值得向后端重签一次再重试，其余错误
+// 重签也拿不到能用的地址，重试只会白烧一次整片下载。
+// Error() 的文案与改造前逐字一致，不改已有日志/错误信息口径。
+type downloadHTTPError struct {
+	Status int
+}
+
+func (e *downloadHTTPError) Error() string {
+	return fmt.Sprintf("下载失败，HTTP状态: %d", e.Status)
+}
+
+// presignExpired 是否为「presigned URL 过期/签名失效」——MinIO 对这两种情况
+// 都回 403（AccessDenied / "Request has expired"），404 是真没有这个对象。
+func presignExpired(err error) bool {
+	var he *downloadHTTPError
+	if errors.As(err, &he) {
+		return he.Status == http.StatusForbidden
+	}
+	return false
+}
+
+// SourceURLsPayload 后端 GET /api/slice-tasks/{id}/source-urls 的响应，
+// 形状刻意与投递 payload 的素材子结构一致（见后端该端点的 docstring）。
+type SourceURLsPayload struct {
+	Source struct {
+		URL string `json:"url"`
+	} `json:"source"`
+	Cover *struct {
+		URL string `json:"url"`
+	} `json:"cover"`
+	Hook []struct {
+		URL string `json:"url"`
+	} `json:"hook"`
+	Outro *struct {
+		URL string `json:"url"`
+	} `json:"outro"`
+	Badges []struct {
+		URL string `json:"url"`
+	} `json:"badges"`
+	ExpiresSeconds int `json:"expires_seconds"`
+}
+
+// RefreshSourceURLs 向后端按任务行重新签发一组素材 presigned GET URL（F172）。
+//
+// 背景：投递时烤进 Redis 消息的 URL 有效期只有 2 小时；任务被看门狗判卡死后
+// requeueStuckTask 沿用**同一份 task JSON** 重投，节点重新认领时源 URL 已过期，
+// 下载第一步就 403 二次死亡（1130 两例，历史 403 全是它）。回调 Token 的 TTL 是
+// 86400 秒且非一次性，所以只有 URL 需要重签。
+func (ft *FileTransfer) RefreshSourceURLs(ctx context.Context, backendURL, taskID, token string) (*SourceURLsPayload, error) {
+	req, err := http.NewRequestWithContext(
+		ctx,
+		http.MethodGet,
+		fmt.Sprintf("%s/api/slice-tasks/%s/source-urls", strings.TrimRight(backendURL, "/"), taskID),
+		nil,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("创建素材URL重签请求失败: %w", err)
+	}
+	if token != "" {
+		req.Header.Set("X-Worker-Token", token)
+	}
+
+	resp, err := ft.client.Do(req)
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, fmt.Errorf("重签已取消: %w", ctx.Err())
+		}
+		return nil, fmt.Errorf("重签请求失败: %w", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(resp.Body)
+		return nil, fmt.Errorf("重签素材URL失败，HTTP状态: %d: %s", resp.StatusCode, truncateForLog(body))
+	}
+
+	var data SourceURLsPayload
+	if err := json.NewDecoder(resp.Body).Decode(&data); err != nil {
+		return nil, fmt.Errorf("解析素材URL重签响应失败: %w", err)
+	}
+	return &data, nil
+}
+
+// truncateForLog 响应体只取前 200 字节进日志，避免把整段 HTML 错误页灌进心跳。
+func truncateForLog(b []byte) string {
+	const max = 200
+	if len(b) > max {
+		return string(b[:max]) + "…"
+	}
+	return string(b)
 }
 
 // uploadURLResponse 后端申请上传 URL 的响应

@@ -2000,6 +2000,115 @@ async def get_slice_upload_url(
     return {"upload_url": upload_url, "file_key": file_key}
 
 
+@worker_router.get("/slice-tasks/{task_id}/source-urls")
+async def refresh_slice_source_urls(
+    task_id: str,
+    x_worker_token: Optional[str] = Header(default=None, alias="X-Worker-Token"),
+    db: AsyncSession = Depends(get_db),
+):
+    """Worker 下载素材前/下载报 403 时，按任务行重新签发一组 presigned GET URL。
+
+    缺陷（F172，2026-11-30 实测）：`_publish_to_worker` 投递时把
+    source/cover/badge/hook/outro 的 presigned GET URL 烤进 Redis 消息，
+    `expires_seconds=7200`。任务被看门狗判卡死后 `requeueStuckTask` 沿用**同一份
+    task JSON** 重投，节点重新认领时消息里的 URL 早已过期，下载第一步 40 ms 就报
+    「下载素材失败: HTTP 403」二次死亡——历史 403 全是这一条，与 MinIO/网络无关。
+    Worker 回调 Token 的 TTL 是 86400 秒且非一次性，所以**只有 URL 会过期**，
+    正确解法是重新签发而不是重新投递整条消息。
+
+    口径与 `_publish_to_worker` 逐字对齐（桶、有效期、钩子顺序）：
+      - 源：`task.source_bucket or MINIO_BUCKET_RAW` + `task.source_file_key`
+        （成品重新剪辑时源在 sliced 桶，靠 source_bucket 还原）
+      - 封面/角标/钩子/片尾：一律 `MINIO_BUCKET_RAW`
+      - `hook_video_keys` 优先于 `hook_video_key`，且**保持列表原序**——
+        `hook_assignments` 是按下标引用钩子的，重新签发绝不能重排
+      - 有效期同为 7200 秒
+
+    响应形状刻意与投递 payload 的子结构一致，Worker 侧可直接原地覆盖。
+    """
+    try:
+        tid = uuid.UUID(task_id)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid task ID format")
+
+    if not await _verify_worker_token(task_id, x_worker_token):
+        raise HTTPException(status_code=401, detail="无效的 Worker Token")
+
+    result = await db.execute(select(SliceTask).where(SliceTask.id == tid))
+    task = result.scalar_one_or_none()
+    if not task:
+        raise HTTPException(status_code=404, detail="Slice task not found")
+
+    expires = 7200
+
+    source_url = None
+    if task.source_file_key:
+        source_url = await get_presigned_url(
+            task.source_bucket or settings.MINIO_BUCKET_RAW,
+            task.source_file_key,
+            expires_seconds=expires,
+        )
+
+    cover_url = None
+    if task.cover_image_key:
+        cover_url = await get_presigned_url(
+            settings.MINIO_BUCKET_RAW,
+            task.cover_image_key,
+            expires_seconds=expires,
+        )
+
+    badge_items = None
+    if task.badges_config:
+        badge_items = []
+        for b in task.badges_config:
+            file_key = (b or {}).get("file_key")
+            if not file_key:
+                continue
+            url = await get_presigned_url(
+                settings.MINIO_BUCKET_RAW,
+                file_key,
+                expires_seconds=expires,
+            )
+            if url:
+                badge_items.append({
+                    "url": url,
+                    "position": b.get("position", "top-left"),
+                    "width": b.get("width"),
+                    "offset": b.get("offset"),
+                    "opacity": b.get("opacity"),
+                })
+
+    hook_urls: List[str] = []
+    hook_keys = list(task.hook_video_keys or [])
+    if not hook_keys and task.hook_video_key:
+        hook_keys = [task.hook_video_key]
+    for hk in hook_keys:
+        url = await get_presigned_url(
+            settings.MINIO_BUCKET_RAW,
+            hk,
+            expires_seconds=expires,
+        )
+        if url:
+            hook_urls.append(url)
+
+    outro_url = None
+    if task.outro_video_key:
+        outro_url = await get_presigned_url(
+            settings.MINIO_BUCKET_RAW,
+            task.outro_video_key,
+            expires_seconds=expires,
+        )
+
+    return {
+        "source": {"url": source_url or ""},
+        "cover": {"url": cover_url} if cover_url else None,
+        "hook": [{"url": u} for u in hook_urls] if hook_urls else None,
+        "outro": {"url": outro_url} if outro_url else None,
+        "badges": badge_items or None,
+        "expires_seconds": expires,
+    }
+
+
 @worker_router.post("/slice-tasks/{task_id}/callback")
 async def slice_task_callback(
     task_id: str,
