@@ -461,6 +461,21 @@ async def upload_multi(
     )
     base_episode_no = base_res.scalar_one()
 
+    # ── 1201 修「长合并期间事务空闲被 PG 掐断」（缺陷 F-合并落库）────────────────
+    # PG 侧 `idle_in_transaction_session_timeout = 60000 ms`（12-01 现网 pg_settings
+    # 实查，`idle_session_timeout` 为 0）会杀掉「事务开着但一分钟不碰库」的连接。
+    # 下面这一段（20 个文件落盘 → 混规格合并重编码 → 传 MinIO → 探测）玄门奶爸
+    # 1–20 集实测墙钟 **398 秒**，期间一次库都不碰 ⇒ 末尾 `db.flush()` 抛
+    # `InterfaceError: connection is closed`：成品已经落到 MinIO（505.7MB 实测可拉），
+    # episodes 行却没写进去，接口回 500。同规格走 `[copy-concat] 免重编码` 只要几秒，
+    # 所以这个坑一直潜伏着，混规格重编码才把它暴露出来。
+    # 解法：重活开始前把已完成的部分（含上面按名新建的 Project）提交掉、释放连接，
+    # 让后面的写入开一个全新的短事务。`expire_on_commit=False`（app/database.py:30）
+    # ⇒ `project` 对象提交后属性仍可用，不会因惰性刷新重新打开事务。
+    # 代价：早提交后异常不再能靠 get_db 的 rollback 收拾残局，故新建项目的回收见
+    # 下方 except 分支；逐集写入也改成每集一提交（见循环内注释）。
+    await db.commit()
+
     # 校验文件扩展名并落盘到临时目录
     tmp_dir = f"/tmp/uploads/multi_{uuid.uuid4().hex}"
     os.makedirs(tmp_dir, exist_ok=True)
@@ -473,6 +488,9 @@ async def upload_multi(
     )
     # 检测命中警告（不拦截，仅提示+标注）
     warnings: List[str] = []
+    # 剧集结果列表在 try 外声明：except 分支要靠「有没有已经写进去的剧集」判断
+    # 是否回收本请求新建的空项目。
+    episodes: List[dict] = []
     try:
         for f in files:
             try:
@@ -539,7 +557,6 @@ async def upload_multi(
                 warnings.append("合并拼接未完成，已回退为逐集上传（原因见上一条警告／服务端日志）")
                 do_merge = False
 
-        episodes: List[dict] = []
         for idx, (p, name) in enumerate(zip(local_paths, names), start=1):
             file_key = f"raw-footage/{project.id}/{uuid.uuid4().hex}_{name}"
             ok = await upload_file_from_path(settings.MINIO_BUCKET_RAW, file_key, p)
@@ -589,8 +606,13 @@ async def upload_multi(
             except Exception:
                 pass
             db.add(episode)
-            await db.flush()
-            await db.refresh(episode)
+            # 每集一提交（原先是 flush＋refresh）：merge=false 的逐集口在同一个循环里
+            # 交替做「传 MinIO」和「写库」，沿用单个长事务的话，第 1 集写完事务就开着
+            # 等第 2 集的大文件上传（单文件几十秒～分钟级），同样撞 60 秒
+            # idle-in-transaction 闸门。提交后靠 `expire_on_commit=False` 直接读
+            # id/created_at（Episode 的 id、created_at、updated_at 全是 Python 侧
+            # default，无服务端默认值），故 refresh 不再需要。
+            await db.commit()
             episodes.append(_serialize_episode(episode))
             # 上传后自动压缩 720p：源超 720p 且开关开启时投递转码任务（video_processing 队列），
             # 转码完成自动替换源视频；失败不影响上传结果（原源保留）。
@@ -603,6 +625,14 @@ async def upload_multi(
                 warnings.append(
                     f"{name} 分辨率 {dims[0]}x{dims[1]} 超过 720p，已排队自动压缩（完成后自动替换源视频）"
                 )
+    except Exception:
+        # 早提交之后，get_db 的 rollback 再也兜不住本请求的副作用（改动前靠它整体回滚）。
+        # 若项目是本请求按名新建、且一集都没写进去（413 超限、存储失败、合并拦下等），
+        # 就把这个空项目收回，别在列表里留「上传失败但项目还在」的孤儿；已经写出剧集的
+        # 批次保留——那是真实进度，删掉反而丢数据。
+        if created_new and not episodes:
+            await _delete_orphan_project(project.id)
+        raise
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
@@ -617,6 +647,26 @@ async def upload_multi(
         ),
         warnings=warnings,
     )
+
+
+async def _delete_orphan_project(project_id) -> None:
+    """回收「按名新建但一集都没写进去」的项目。
+
+    重活前提交（见 upload_multi 里的 1201 注释）之后，get_db 的 rollback 不再能兜住
+    这一副作用，所以失败路径要手工删。用**独立 session**：请求那条连接可能已经因为
+    长空闲被 PG 掐断，靠 `db` 删会二次失败并把原始异常盖掉。删除本身失败只记日志。
+    """
+    from sqlalchemy import delete
+
+    from app.database import async_session_factory
+
+    try:
+        async with async_session_factory() as sdb:
+            await sdb.execute(delete(Project).where(Project.id == project_id))
+            await sdb.commit()
+        logger.warning("多视频上传失败，已回收本次新建的空项目 %s", project_id)
+    except Exception:
+        logger.exception("回收上传失败遗留的空项目 %s 失败", project_id)
 
 
 async def _probe_dimensions(file_path: str) -> Optional[tuple[int, int]]:
