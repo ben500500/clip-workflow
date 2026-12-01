@@ -60,11 +60,15 @@ class Settings(BaseSettings):
     # 上传完成自动转码 720p 并替换源（省存储、加快选点/切片）。可 env 关闭。
     UPLOAD_COMPRESS_720P: bool = True
     ALLOWED_VIDEO_EXTENSIONS: str = ".mp4,.avi,.mov,.mkv,.webm"
-    # 多视频上传「秒差检测」（音画同步粗检）总开关：默认关闭。
+    # 多视频上传「秒差检测」（音画同步粗检）总开关。
+    # 1201 起默认**开启**：玄门奶爸两条合并剧集播到 7:22 就定格/黑屏/尾段有声无画，
+    # 事后用生产函数复跑 `_check_av_sync` 得 diff=-299.249（本该 400 拦下），但当时
+    # env=False 且请求没带 second_diff_detect ⇒ 全程放行。日志里 06:00:20 的 400 紧接
+    # 06:01:46 的 201，说明开关被关掉后重试——把默认改成 True，不再依赖调用方自觉。
     # 开启后多视频批量上传会对每个视频做音画时长差校验，发现不同步时
     # 改为「提示警告 + 标注剧集」而非拦截上传；前端上传弹窗另有独立开关，
     # 前端显式传 true 时生效，env=true 作为默认/总闸（前端未传或传 false 仍受 env 强制）。
-    MULTI_UPLOAD_SECOND_DIFF_DETECT: bool = False
+    MULTI_UPLOAD_SECOND_DIFF_DETECT: bool = True
 
     # App
     DEBUG: bool = False

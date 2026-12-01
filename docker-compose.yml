@@ -209,8 +209,8 @@ services:
     # （2026-11-18 曾因某次 docker update 手动设 2g 触发 cgroup OOM，
     #  ASR 加载完模型即被杀、选点失败——显式写进 compose 固化，
     #  并禁止再次用 docker update 调小）
-    mem_limit: 6g
-    memswap_limit: 7g
+    mem_limit: 7g   # 12-01 由 6g 提：FunASR paraformer-large 常驻 RSS 5365MB，cgroup memory.peak 已顶满 6144MB（events.max 1210，尚未 oom_kill）
+    memswap_limit: 9g   # 配 7g 主限留 2g swap 余量（原 6g＋7g 只有 1g 余量，peak 顶格）
     networks:
       - clip-network
     depends_on:
@@ -237,9 +237,9 @@ services:
       # 默认 cpu/int8，无 GPU 环境自动回退，不影响其它服务。
       WHISPER_DEVICE: ${WHISPER_DEVICE:-cpu}
       WHISPER_COMPUTE_TYPE: ${WHISPER_COMPUTE_TYPE:-int8}
-      # 画面理解（Frame Analysis）：本地 Ollama 视觉模型，容器内经 clip-network 直达
+      # 画面理解（Frame Analysis）：默认在线视觉模型 llm；ollama 走本地视觉（需先 pull 模型）
       FRAME_ANALYSIS_ENABLED: ${FRAME_ANALYSIS_ENABLED:-false}
-      FRAME_ANALYSIS_PROVIDER: ${FRAME_ANALYSIS_PROVIDER:-ollama}
+      FRAME_ANALYSIS_PROVIDER: ${FRAME_ANALYSIS_PROVIDER:-llm}
       # 在线视觉模型（FRAME_ANALYSIS_PROVIDER=llm 时启用，如 Agnes agnes-2.0-flash）
       LLM_API_BASE: ${LLM_API_BASE:-https://apihub.agnes-ai.com/v1}
       LLM_API_KEY: ${LLM_API_KEY:-}

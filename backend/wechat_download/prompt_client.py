@@ -171,7 +171,7 @@ class PromptClient:
         try:
             resp = await self._client.post(self._url(self.submit_path), data=payload)
         except httpx.HTTPError as e:
-            raise PromptError(f"提交反推任务请求失败: {e}") from e
+            raise PromptError(f"提交反推任务请求失败: {str(e) or type(e).__name__}") from e
 
         if resp.status_code != 200:
             raise PromptError(f"提交反推任务 http {resp.status_code}: {_truncate(resp.text, 200)}")

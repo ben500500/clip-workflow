@@ -150,7 +150,7 @@ class UploadClient:
                 timeout=httpx.Timeout(upload_timeout),
             )
         except httpx.HTTPError as e:
-            raise UploadError(f"上传视频到存储失败: {e}") from e
+            raise UploadError(f"上传视频到存储失败: {str(e) or type(e).__name__}") from e
 
         if not (200 <= resp.status_code < 300):
             raise UploadError(f"上传视频到存储 http {resp.status_code}: {_truncate(resp.text)}")

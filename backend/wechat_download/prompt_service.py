@@ -26,6 +26,7 @@ from datetime import datetime, timedelta
 from typing import Optional
 
 from sqlalchemy import select, update
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
@@ -235,6 +236,43 @@ async def prompt_task_scope_stmt(current_user: Optional[User], limit: int = 50):
     return stmt
 
 
+async def _mark_task_failed(db: AsyncSession, task: WechatDlPromptTask, message: str) -> None:
+    """fail-soft 收尾：把任务写成 failed，绝不把异常再抛给调用方。
+
+    11-30 现网事故：上传撞 TLS 抖动（httpcore.ConnectError）后，fail-soft 的 commit
+    又踩上一条已经断掉的连接（长上传敞着事务，被 idle_in_transaction_session_timeout
+    掐掉），一次外部失败被放大成任务硬失败、任务行僵在 processing。这里连接坏了就换
+    一条干净会话按 id 写回——连接池开了 pre_ping，新拿到的必定是活连接。
+    """
+    msg = str(message or "").strip()[:500] or "未知错误"
+    now = datetime.utcnow()
+    task.status = PT_FAILED
+    task.error = msg
+    task.updated_at = now
+    try:
+        await db.commit()
+        return
+    except SQLAlchemyError:
+        logger.warning("反推任务失败状态落库失败 task=%s，换新会话重写", task.id, exc_info=True)
+    try:
+        await db.rollback()
+    except Exception:  # noqa: BLE001 — 连接已死时 rollback 也会抛，写回才是要害
+        pass
+    try:
+        # 延迟导入：正常路径不依赖 app.database，避免模块级循环引用
+        from app.database import async_session_factory
+
+        async with async_session_factory() as fresh:
+            await fresh.execute(
+                update(WechatDlPromptTask)
+                .where(WechatDlPromptTask.id == task.id)
+                .values(status=PT_FAILED, error=msg, updated_at=now)
+            )
+            await fresh.commit()
+    except Exception:  # noqa: BLE001 — fail-soft 契约：状态写不回也不能再往上抛
+        logger.exception("反推任务失败状态换会话重写也失败 task=%s", task.id)
+
+
 async def create_prompt_task(
     db: AsyncSession,
     *,
@@ -261,15 +299,14 @@ async def create_prompt_task(
     # 先提交：外部请求可能耗时数秒，且失败时要保证用户能在列表里看到这条失败的记录
     await db.commit()
     await db.refresh(task)
+    # refresh 会重新起事务；出网前必须结掉（连接晾着撞 idle_in_transaction_session_timeout=60s）
+    await db.commit()
 
     client = PromptClient()
     try:
         provider_task_id = await client.submit(task.source_url, max_duration)
     except PromptError as e:
-        task.status = PT_FAILED
-        task.error = str(e)[:500]
-        task.updated_at = datetime.utcnow()
-        await db.commit()
+        await _mark_task_failed(db, task, str(e))
         logger.warning("反推提示词任务提交失败 task=%s: %s", task.id, e)
         return task
     finally:
@@ -612,6 +649,9 @@ async def create_upload_prompt_task(
     # 先提交：上传大文件可能耗时数分钟，必须先让用户在列表里看到这条在跑的任务
     await db.commit()
     await db.refresh(task)
+    # refresh 会重新起事务；上传前必须结掉——连接晾着超 60s 会被
+    # idle_in_transaction_session_timeout 掐断，失败收尾的 commit 就再也落不回去
+    await db.commit()
 
     ctype = content_type_for(file_name)
     up = UploadClient()
@@ -621,10 +661,7 @@ async def create_upload_prompt_task(
             ticket, file_obj, file_name=file_name, size_bytes=size_bytes, content_type=ctype,
         )
     except UploadError as e:
-        task.status = PT_FAILED
-        task.error = str(e)[:500]
-        task.updated_at = datetime.utcnow()
-        await db.commit()
+        await _mark_task_failed(db, task, str(e))
         logger.warning("反推提示词上传失败 task=%s: %s", task.id, e)
         return task
     finally:
@@ -634,16 +671,15 @@ async def create_upload_prompt_task(
     task.updated_at = datetime.utcnow()
     await db.commit()
     await db.refresh(task)
+    # 同上：提交 doc/120 前把 refresh 起的事务结掉，别把连接晾在网络上
+    await db.commit()
 
     # 拿到 fileUrl 后走既有提交链路（doc/120），复用同一套 fail-soft 与计费口径
     client = PromptClient()
     try:
         provider_task_id = await client.submit(task.source_url, max_duration)
     except PromptError as e:
-        task.status = PT_FAILED
-        task.error = str(e)[:500]
-        task.updated_at = datetime.utcnow()
-        await db.commit()
+        await _mark_task_failed(db, task, str(e))
         logger.warning("反推提示词任务提交失败 task=%s: %s", task.id, e)
         return task
     finally:

@@ -47,9 +47,17 @@ class VisionLLMClient:
         api_key: Optional[str] = None,
         model: Optional[str] = None,
     ):
-        self.base_url = (base_url or LLM_API_BASE).rstrip("/")
-        self.api_key = api_key or LLM_API_KEY
-        self.model = model or FRAME_ANALYSIS_MODEL
+        # 12-01 修「画面理解在线链路必 401」：LLM_API_* 这三个值是 **import 期**从
+        # os.environ 拷进 shared_config 的常量，而 main.py 每次选点只改 os.environ
+        # （系统设置 llm_config 的网关/密钥运行时下发，跑完还原）。于是
+        # frame_analysis_config.vision_api_key 留空时，这里拿到的是 import 期的旧密钥，
+        # 与运行时下发的 vision_base 不同源 → 现网实测 HTTP 401 Invalid API-key
+        # （qwen3.8-flash + Qianwen 网关，配的是 .env 里那把 MiMo 令牌）。
+        # 文本链路 llm_manager 一直是 os.getenv 动态读，所以它没事——这里改成同口径：
+        # 显式参数 > 运行期环境变量 > import 期常量（.env 兜底）。
+        self.base_url = (base_url or os.getenv("LLM_API_BASE", "").strip() or LLM_API_BASE).rstrip("/")
+        self.api_key = api_key or os.getenv("LLM_API_KEY", "").strip() or LLM_API_KEY
+        self.model = model or os.getenv("FRAME_ANALYSIS_MODEL", "").strip() or FRAME_ANALYSIS_MODEL
 
     @property
     def available(self) -> bool:

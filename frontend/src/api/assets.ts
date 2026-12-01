@@ -463,6 +463,8 @@ export interface AssetOutput {
   downloaded_at: string | null;
   /** 批 K（素材墙）：归属素材编号 / 生产单钩子号，卡片标注用 */
   asset_code: string | null;
+  /** 2026-11-29 钩子挑选弹窗：分组标题要带素材标题（纯编号一线认不出是哪部剧） */
+  asset_title?: string | null;
   /** A′：投产人显示名（拼接产物 production_id NULL＝公共） */
   owner_name?: string | null;
   /** 批 AA：投产人用户 id（公共拼接产物＝null）；墙「上传人」下拉候选用它 */
@@ -786,6 +788,34 @@ export interface AssetProductionListResult {
 export interface AssetOutputListResult {
   total: number;
   items: AssetOutput[];
+}
+
+/** POST /assets/outputs/as-hook 的响应（复制到 hook/ 的每条一个 key） */
+export interface AssetOutputAsHookResult {
+  items: {
+    output_id: string;
+    /** 已是 hook/ 前缀的新 key，原成片不受影响 */
+    file_key: string;
+    file_name: string;
+    duration: number | null;
+    resolution: string | null;
+  }[];
+  message: string;
+}
+
+/** GET /assets/slice-history-picker 的响应（项目 → 剧集 → 两类历史） */
+export interface AssetSliceHistoryPickerResult {
+  groups: {
+    project_id: string | null;
+    project_name: string;
+    episodes: {
+      episode_id: string;
+      episode_title: string;
+      slices: { id: string; label: string; duration: number | null; resolution: string | null; created_at: string }[];
+      candidates: { id: string; label: string; duration: number | null; score: number | null; clip_type: string | null; created_at: string }[];
+    }[];
+  }[];
+  message: string;
 }
 
 /** 成片墙分组清单的一行（两级视图第一级，2026-11-07 用户口径） */
@@ -2562,12 +2592,24 @@ export type AssetConcatOrder = 'asset_first' | 'second_first';
 export type AssetConcatSecondSource = 'asset' | 'slice';
 
 /** POST /assets/concat —— 两段直拼，不选点、不剪切 */
+export interface AssetConcatSegment {
+  source: AssetConcatSecondSource | 'output' | 'candidate';
+  /** 该来源的行 id（asset_items.id / slice_outputs.id / asset_outputs.id） */
+  id: string;
+}
+
 export interface AssetConcatRequest {
-  /** A 段：产物挂在这条素材名下，stage_compose 也写它 */
-  asset_id: string;
-  second_source: AssetConcatSecondSource;
+  /** 老路径 A 段：产物挂在这条素材名下，stage_compose 也写它。**与 segments 二选一** */
+  asset_id?: string;
+  second_source?: AssetConcatSecondSource;
   /** asset_items.id 或 slice_outputs.id */
-  second_id: string;
+  second_id?: string;
+  /**
+   * 新路径（墙口）：2～3 段按列表顺序拼。锚点素材＝第一段能解析出素材的那一段；
+   * stage_compose 只在所有段同素材且没有切片段时点亮。
+   */
+  segments?: AssetConcatSegment[];
+  /** 仅老路径生效：asset_first＝本条在前 / second_first＝另一段在前 */
   order?: AssetConcatOrder;
   /** 可选：挂回某条生产单；不传就是无主产物（拼接不强制要有生产单） */
   production_id?: string | null;
@@ -2588,11 +2630,16 @@ export interface AssetConcatResult {
   file_size: number | null;
   /** 实际产出画幅，如 720x1280 —— 由排在最前那段决定 */
   resolution: string | null;
-  /** 拼完后的素材状态（通常从 composing 收敛到 ready） */
+  /** 拼完后的素材状态（通常从 composing 收敛到 ready；跨素材组装不动任何素材） */
   asset_status: AssetStatus;
-  order: AssetConcatOrder;
-  /** 两段的可读标签，按实际拼接顺序排 */
+  /** 仅老路径回；segments 路径顺序就是列表顺序，回 null */
+  order: AssetConcatOrder | null;
+  /** 各段的可读标签，按实际拼接顺序排 */
   segments: string[];
+  /** wall＝成片墙 segments 路径；legacy＝老三件 */
+  via: 'wall' | 'legacy';
+  /** 本次有没有把某条素材的 stage_compose 点亮（跨素材组装＝false） */
+  stage_compose_written: boolean;
   elapsed_seconds: number;
   message: string;
 }
@@ -3371,6 +3418,20 @@ export const assetApi = {
   // 简单拼接：两段按人选顺序直拼（不选点不剪切）。同步等 ffmpeg——
   // 两条短片实测几秒到几十秒，但"从桶里取回两段 + 重编码"最坏会超过 client.ts 默认的 60 秒，
   // 那时后端其实还在跑、前端先报超时。上限与后端 autoclip 的 900s 同口径（同一个常量）。
+  /**
+   * 把成片墙勾选的豆包成片**复制**进切片钩子前缀 `hook/`（素材后端同桶服务端 copy，
+   * 不落盘不转码），返回的 file_key 直接塞进切片详情的 hookVideoKeys——之后它就是
+   * 一条普通钩子（混搭/片头片尾照旧）。后端校验 1～10 条、存在、kind ∉ (package, copy)；
+   * 失败整批 502 点名第几条。为什么要复制不引用：raw-preview 白名单不放 `asset/`
+   * （引用则悬停预览 400），且删成片连桶对象删（引用＝给切片任务埋雷）。
+   */
+  /** 「转去拼接 · 再加一段」的分组数据源（项目 → 剧集 → 切片历史＋选点历史；无权项目整组隐藏） */
+  sliceHistoryPicker: (limitProjects?: number) =>
+    client.get('/assets/slice-history-picker', { params: { limit_projects: limitProjects } }) as Promise<AssetSliceHistoryPickerResult>,
+
+  outputsAsHook: (outputIds: string[]) =>
+    client.post('/assets/outputs/as-hook', { output_ids: outputIds }) as Promise<AssetOutputAsHookResult>,
+
   concat: (data: AssetConcatRequest) =>
     client.post('/assets/concat', data, { timeout: MODEL_WAIT_TIMEOUT }) as Promise<AssetConcatResult>,
 
