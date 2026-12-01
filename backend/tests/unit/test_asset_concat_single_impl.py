@@ -24,6 +24,12 @@
 4. `_ffmpeg_concat` 只剩「多文件合并上传」那**一个**调用点，且它的禁止新增调用方告示
    还在（告示被删＝下一个人又开始复用它）；
 5. 素材库三条拼接线全部走 `_concat_render`，没人绕过去自己接 ffmpeg。
+
+**跑法限制（2026-12-01 踩过）**：本用例扫的是**仓库根**的 `engines/`（`parents[3] / "engines"`），
+所以只能在仓库树布局下跑。镜像里代码是扁平的 `/app` 且没有 `engines/`（生产靠 compose 只读挂载
+`./engines:/app/engines`），`docker run --rm -w /app clip-backend:latest pytest …` 会得到
+`concat 滤镜串出现在 []` 这种**假红**。正确姿势＝整棵树挂进去再跑：
+`docker run --rm -v /home/cc12703/clip-workflow:/repo -w /repo/backend --env-file … clip-backend:latest -c 'python -m pytest tests/unit/test_asset_concat_single_impl.py -q'`。
 """
 
 import ast
