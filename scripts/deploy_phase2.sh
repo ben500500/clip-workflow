@@ -71,7 +71,8 @@ if [ "$DRY_RUN" = "1" ]; then
       clip-slice-worker*) echo "    $s: docker run --rm --entrypoint /bin/sh ${SVC_IMAGE[$s]} -c 'test -f /app/engines/slice.py && test -x /app/slice-worker'"
                           echo "    $s: 镜像内引擎冒烟（同镜像只做一次）"
                           echo "        - python3 /app/engines/tests/test_vert2horiz_entry_smoke.py   # 必须 exit 0"
-                          echo "        - python3 /app/engines/tests/test_slice_ffmpeg_heartbeat.py   # exit 0 通过 / 3 跳过(缺 ffmpeg) / 其它失败" ;;
+                          echo "        - python3 /app/engines/tests/test_slice_ffmpeg_heartbeat.py   # exit 0 通过 / 3 跳过(缺 ffmpeg) / 其它失败"
+                          echo "        - python3 /app/engines/tests/test_output_tier_v2h_guard.py    # 必须 exit 0（纯函数，竖转横档位护栏）" ;;
       clip-frontend*)   echo "    $s: docker run --rm --entrypoint /bin/sh ${SVC_IMAGE[$s]} -c 'nginx -t'" ;;
       *)                echo "    $s: （无专属预检，仅镜像存在性检查）" ;;
     esac
