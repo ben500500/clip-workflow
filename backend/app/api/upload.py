@@ -26,6 +26,7 @@ from app.services.upload_service import (
     validate_file_name,
 )
 from app.services.minio_service import upload_file_from_path
+from app.services import asset_compose_service as compose
 from app.utils.helpers import utc_iso
 
 logger = logging.getLogger(__name__)
@@ -502,16 +503,17 @@ async def upload_multi(
             merged_path = os.path.join(tmp_dir, f"merged_{uuid.uuid4().hex}.mp4")
             merge_notes: List[str] = []
             merged = await _ffmpeg_concat(local_paths, merged_path, merge_notes)
+            # 段级体检里「真缺画面」的那类**不受 sec_diff_on 开关影响**直接拦，也**不看
+            # 拼接成不成**——1201 玄门奶爸那两条就是被「开关关着」放行的，成品播到 7:22
+            # 画面就不再动了（定格 248.7s ＋ 黑帧 372.8s ＋ 尾段 299.25s 有声无画）。
+            # 拼接失败时素材照样是坏的，退化成逐集上传只会把坏画面换个包装入库。
+            defects = [n for n in merge_notes if "无法自动修复" in n]
+            if defects:
+                raise HTTPException(
+                    status_code=400,
+                    detail="分段素材画面缺失，合并已拦下：" + "；".join(defects),
+                )
             if merged:
-                # 段级体检里「真缺画面」的那类**不受 sec_diff_on 开关影响**直接拦：
-                # 1201 玄门奶爸那两条剧集就是被「开关关着」放行的，成品播到 7:22
-                # 画面就不再动了（定格 248.7s ＋ 黑帧 372.8s ＋ 尾段 299.25s 有声无画）。
-                defects = [n for n in merge_notes if "无法自动修复" in n]
-                if defects:
-                    raise HTTPException(
-                        status_code=400,
-                        detail="分段素材画面缺失，合并已拦下：" + "；".join(defects),
-                    )
                 # 已自动重定时的段留痕给用户看（修过什么、修到什么程度）
                 warnings.extend(merge_notes)
                 # 合并产物音画校验：仅在秒差检测开启时执行（与逐集检测共用开关）。
@@ -530,7 +532,11 @@ async def upload_multi(
                 # 合并后的命名：优先用传入的项目名，否则用当前项目名
                 names = [f"{(project_name or project.name or 'merged')}.mp4"]
             else:
-                # 拼接失败时不阻断：回退为逐集上传
+                # 拼接失败时不阻断：回退为逐集上传。但**原因必须说出口**——1201 起
+                # 这里不再有「本地配方兜底」，引擎不可用/素材太碎都会走到这一支，
+                # 静默退化成就只有「怎么没合成一条」，根因全埋在日志里。
+                warnings.extend(merge_notes)
+                warnings.append("合并拼接未完成，已回退为逐集上传（原因见上一条警告／服务端日志）")
                 do_merge = False
 
         episodes: List[dict] = []
@@ -854,15 +860,15 @@ async def _retime_video(src: str, dst: str, rate: float) -> bool:
 async def _ffmpeg_concat(paths: List[str], out_path: str, notes: List[str] = None) -> bool:
     """用 ffmpeg 把多个视频顺序拼接为一个（优先不转码，参数不一致时回退重编码）。
 
-    ⛔ **仅限「多文件合并上传」这一条口（upload.py:498），禁止新增调用方。**
-    第 3 步回退档硬编码 `scale=1920:1080`（下面 :712）：那是给手机横拍合并用的，
-    我们素材库全线是 9:16 竖屏（豆包成片恒 720×1280），走这里会被加左右黑边塞进横框
-    ——「合并成功但构图坏」。拼接的唯一实现是
-    `services/asset_compose_service.py`（目标规格＝最前段、混规格绝不流拷贝、
-    缺音轨补 anullsrc 三条结论都在那儿），守卫用例见
+    ⛔ **仅限「多文件合并上传」这一条口，禁止新增调用方。**
+    要拼视频请用 `services/asset_compose_service.py`（`concat_segments`＝素材库那套
+    2～3 段闸门；`merge_concat_for_upload`＝本口用的合并专用出口），守卫用例见
     `tests/unit/test_asset_concat_single_impl.py`。
-    （1123 §9.3 concat 收口：要么改这边要么改那边，选定「标死这边」——
-    改上传合并线要回归真机录屏那批用例，收益 0、风险有。）
+    （1123 §9.3 concat 收口原本选的是「标死这边」，因为本函数第 3 步的回退档硬编码
+    横屏 `scale=1920:1080`——我们全线 9:16 竖屏（豆包成片恒 720×1280），走那条会把
+    片子加左右黑边塞进横框，「合并成功但构图坏」。**1201 已把这两步删掉、改为委托
+    引擎**（同一套事故成因：混规格时 `-c copy` 静默照抄坏结构、横屏回退档再压掉画面），
+    现在本函数只剩「逐段体检＋归一化」，配方全仓一份在 `engines/slice.py`。）
 
     关键修复：手机录制的 MP4 常带 edit list / 非零起始时间戳，各段 DTS 不连续，
     直接 `concat -c copy` 会在接缝处产生 Non-monotonic DTS、时长被严重撑高、
@@ -899,26 +905,17 @@ async def _ffmpeg_concat(paths: List[str], out_path: str, notes: List[str] = Non
                 return False
             norm_paths.append(np)
 
-        # 2) 优先直接流拷贝拼接（无损、最快）
-        list_path = os.path.join(work_dir, "list.txt")
-        with open(list_path, "w", encoding="utf-8") as f:
-            for p in norm_paths:
-                f.write(f"file '{p}'\n")
-        ok = await _run_ffmpeg([
-            "ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", list_path,
-            "-c", "copy", out_path,
-        ])
-        if ok and os.path.isfile(out_path) and os.path.getsize(out_path) > 0:
-            return True
-
-        # 3) 回退：重编码拼接（编码/分辨率/帧率不一致时，保证合并成功）
-        ok2 = await _run_ffmpeg([
-            "ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", list_path,
-            "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
-            "-vf", "scale=1920:1080:force_original_aspect_ratio=decrease,pad=1920:1080:(ow-iw)/2:(oh-ih)/2",
-            "-r", "25", "-c:a", "aac", "-b:a", "128k", out_path,
-        ])
-        return bool(ok2 and os.path.isfile(out_path) and os.path.getsize(out_path) > 0)
+        # 2) 拼接：委托给切片引擎（同规格走流拷贝、混规格按最前段归一重编码、
+        #    缺音轨补 anullsrc、按连续同签名分组控住一次打开的输入数以免 OOM）。
+        #    这里不再持有第二套 ffmpeg 配方——1201 之前的 `-f concat` 两步回退就是
+        #    混规格被静默压扁的现场，删干净比留个"兜底"更安全。
+        err = await compose.merge_concat_for_upload(norm_paths, out_path, notes=notes)
+        if err:
+            logger.error("合并上传拼接失败：%s", err)
+            if notes is not None:
+                notes.append(f"合并拼接失败：{err}")   # 调用方靠它把原因带进响应，别只留日志
+            return False
+        return bool(os.path.isfile(out_path) and os.path.getsize(out_path) > 0)
     except Exception as e:
         logger.error(f"ffmpeg concat 异常: {e}")
         return False

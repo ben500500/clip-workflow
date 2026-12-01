@@ -46,6 +46,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 from typing import Any, Dict, List, Optional, Tuple
 
 logger = logging.getLogger(__name__)
@@ -56,7 +57,9 @@ KIND_COMPOSED = "composed"
 # 支持作为拼接输入的取值（来源＝哪张表，不是"本地/NAS"这种物理位置）
 SOURCE_ASSET = "asset"     # asset_items（素材库已入库片段，含"本地上传后落库"的那条路径）
 SOURCE_SLICE = "slice"     # slice_outputs（现网切片产物，sliced 桶）
-INPUT_SOURCES = (SOURCE_ASSET, SOURCE_SLICE)
+SOURCE_OUTPUT = "output"   # asset_outputs（成片墙上的豆包成片等产物；2026-11-28 墙口"转去拼接"）
+SOURCE_CANDIDATE = "candidate"  # clip_candidates（短剧切片的选点候选：源片上的 [start,end] 区间；2026-11-29）
+INPUT_SOURCES = (SOURCE_ASSET, SOURCE_SLICE, SOURCE_OUTPUT, SOURCE_CANDIDATE)
 
 # 顺序取值：拼在前 / 拼在后（用户明确要求可选）
 ORDER_ASSET_FIRST = "asset_first"    # 素材库片段在前，第二段在后
@@ -87,6 +90,58 @@ MAX_SEGMENT_SECONDS = 600.0
 # 下载缓存件／已入库产物，被搬走就是数据事故）。别下调到 1。
 MAX_SEGMENTS = 3
 MIN_SEGMENTS = 2
+
+# 合并上传（多集拼一条）末轮一次允许同时打开几路输入。钉这个数的是**内存**，不是段数：
+# 引擎的重编码拼接是一条 ffmpeg 同时开所有输入，而 clip-backend 容器闸门只有 2 GiB。
+# 1201 在 163 现网镜像上实测（日志 /home/cc12703/mt_probe/matrix.log、merge_val/mem.log）：
+#   20 路 / 2g → 3.4 秒 OOM（dmesg anon-rss 2042MB）；20 路 / 4g → 327 秒 OOM（4138MB）；
+#   6 路 / 2g → **跑完**（552 秒内容 249 秒编完，视频/音频时长一致）；
+#   9 路 / 2g → 30 秒内 anon 就顶到 2050MB、memory.current 贴着 2147479552＝闸门上限，
+#              当时没被杀，但整条合并要贴着上限跑 40 分钟——同容器还开着 API，不能这么赌。
+# ⇒ 线性口径 ≈ **230 MB/路**（9 路 2050MB 反推，6 路 ≈1.37GB＝闸门的 68%，与 T3 实测相符），
+#   取 6 是唯一有「跑完」证据的那档。超了就分批，见 merge_concat_for_upload。
+MERGE_CONCAT_MAX_INPUTS = 6
+
+
+def cut_segment_file(src_path: str, start: float, end: float, out_path: str) -> None:
+    """把选点候选（源片上的 [start,end] 区间）切成独立文件，供 concat_segments 当一段用。
+
+    为什么放适配层而不是引擎：切割是**单段预处理**，不是拼接配方——引擎的
+    `concat_segments` 拿到的仍是切好的完整文件，配方唯一性守卫（§9.3）不变。
+    先 `-c copy`（快、无损）；候选区间多半对不齐关键帧，copy 出来时长会飘，
+    所以切完必探时长，偏差超过 0.6s 就回退重编码（慢一点但时长准）。
+    三个被守卫禁用的配方串一个都不写（守卫扫裸文本，注释里复述也算数）——照旧绿。
+
+    2026-11-29 用户口径：「切片里面选点的历史和切片的历史都要能选择」——选点候选
+    是时间戳不是文件，这是把时间戳变成可拼段的唯一一步。
+    """
+    import subprocess
+
+    if end <= start:
+        _fail(400, f"选点区间不合法（{start:.2f}～{end:.2f}）")
+    duration = end - start
+    cmd = [
+        "ffmpeg", "-y", "-loglevel", "error",
+        "-ss", f"{start:.3f}", "-i", src_path, "-to", f"{end:.3f}",
+        "-c", "copy", out_path,
+    ]
+    proc = subprocess.run(cmd, capture_output=True, text=True)
+    ok = proc.returncode == 0 and os.path.isfile(out_path) and os.path.getsize(out_path) > 0
+    drifted = False
+    if ok:
+        info = probe_media(out_path)
+        got = float(info.get("duration") or 0) if info else 0.0
+        drifted = abs(got - duration) > 0.6
+    if not ok or drifted:
+        # 关键帧没对齐：回退重编码（时长准优先于速度；拼接本来也会按目标规格重编码）
+        cmd2 = [
+            "ffmpeg", "-y", "-loglevel", "error",
+            "-ss", f"{start:.3f}", "-i", src_path, "-to", f"{end:.3f}",
+            "-c:v", "libx264", "-preset", "veryfast", "-c:a", "aac", out_path,
+        ]
+        proc2 = subprocess.run(cmd2, capture_output=True, text=True)
+        if proc2.returncode != 0 or not os.path.isfile(out_path) or os.path.getsize(out_path) == 0:
+            _fail(502, f"选点片段切割失败：{proc2.stderr[-200:] if proc2.stderr else 'ffmpeg 无输出'}")
 
 
 def _fail(status: int, detail: str) -> None:
@@ -385,6 +440,15 @@ async def concat_segments(paths: List[str], target: Dict[str, Any], out_path: st
     engine, err = _load_engine()
     if engine is None:
         return err
+    return await _engine_concat(engine, paths, out_path)
+
+
+async def _engine_concat(engine: Any, paths: List[str], out_path: str) -> Optional[str]:
+    """把 paths 交给引擎拼成 out_path：成功回 None，失败回一句能给人看的原话。
+
+    阻塞的 ffmpeg 一律放线程池——素材库拼接和合并上传都是**同步等结果**的 HTTP 请求，
+    贴着事件循环跑会把同容器里的其它接口一起拖住。
+    """
     loop = asyncio.get_running_loop()
     try:
         await loop.run_in_executor(
@@ -397,6 +461,121 @@ async def concat_segments(paths: List[str], target: Dict[str, Any], out_path: st
     if not _nonempty(out_path):
         return "引擎报成功但产物文件不存在或是空的（别当成功交付）"
     return None
+
+
+# ──────────────  多文件合并上传的拼接口（1201 方案）  ──────────────
+#
+# 为什么单开一口而不复用上面的 `concat_segments`：那道 2～3 段闸门是给素材库
+# 「钩子＋正片＋片尾」设计的（11-25 文档明写别放宽），而合并上传一次是 1～20 集、
+# 几十段。两口的**配方是同一个引擎**，差别只在闸门和「一次允许开几路输入」。
+# 这一口存在的唯一理由是把 `api/upload.py::_ffmpeg_concat` 里那套自己写的
+# `-f concat` 配方（含硬编码 `scale=1920:1080` 横屏回退档）请出业务代码——
+# 全仓 concat 配方只留引擎一份（守卫：tests/unit/test_asset_concat_single_impl.py）。
+
+
+def _group_by_signature(engine: Any, paths: List[str]) -> List[List[str]]:
+    """按「连续同 AV 签名」把段切成组，签名口径直接借引擎的 `_av_signature`。
+
+    - 同组＝编码/宽高/像素格式/SAR/帧率/音频参数全一致 → 引擎会走 concat demuxer
+      流拷贝，无损、秒级、几乎不吃内存。
+    - 只看**连续**段：组内顺序就是成片顺序，跨组重排会把画面顺序打乱。
+    - 探不到签名（或引擎根本没有 `_av_signature`）时不分组，原样一段一组交出去——
+      分组是省内存的优化，不是正确性前提；宁可慢，不要在引擎版本漂移时炸合并。
+    """
+    probe = getattr(engine, "_av_signature", None)
+    if not callable(probe):
+        return [[p] for p in paths]
+    runs: List[List[str]] = []
+    prev: Any = None
+    for p in paths:
+        try:
+            sig = probe(p)
+        except Exception as exc:  # noqa: BLE001 - 探测失败不该让整次合并失败
+            logger.warning("AV 签名探测失败（该段自成一组）%s: %s", p, exc)
+            sig = None
+        if sig is not None and prev is not None and runs and sig == prev:
+            runs[-1].append(p)
+        else:
+            runs.append([p])
+        prev = sig
+    return runs
+
+
+async def merge_concat_for_upload(
+    paths: List[str], out_path: str, notes: Optional[List[str]] = None
+) -> Optional[str]:
+    """多集合并上传的拼接出口：配方全在切片引擎，本函数只管「别一次开太多路输入」。
+
+    成功回 None，失败回一句能给人看的原话（调用方据此报错，**不要再自己拼第二套
+    ffmpeg 配方**）。引擎不可用＝直接失败，不再退回旧的本地配方：那套配方正是
+    1201「混规格被静默压掉 299 秒画面」的成因，留着它等于留着事故。
+
+    为什么要分组：20 集这种输入的规格并不齐（实测 1080×1918/1920/1880 混着 24/30fps），
+    引擎判签名不一致 → 走重编码 → 一条 ffmpeg 同时开 20 路输入 → 2 GiB 闸门下被 OOM
+    打死（1201 实测 rc=-9、anon-rss 2042 MB；9 路也实测贴着上限 2050 MB 才勉强活着）。
+    按连续同签名预拼成组能把末轮路数压到组数（这次 20 集＝9 组），组内还是无损流拷贝；
+    组数仍超过 `MERGE_CONCAT_MAX_INPUTS` 时再分批收拢——代价是多一代重编码（画质按同档
+    crf 计），但比在 API 容器里把内存顶穿再被杀强。
+    """
+    if len(paths) < 2:
+        return "合并上传至少要两段"
+    if not shutil.which("ffmpeg"):
+        return "服务器里没有 ffmpeg，拼不了（找运维持容器镜像）"
+    if not shutil.which("ffprobe"):
+        return "服务器里没有 ffprobe，探不了规格"
+    engine, err = _load_engine()
+    if engine is None:
+        return err
+
+    work_dir = tempfile.mkdtemp(prefix="merge_concat_")
+    try:
+        # 1) 连续同签名预拼：≥2 段的组交给引擎（签名一致 → 流拷贝，无损秒级）；
+        #    单段组**原样传下去**，绝不喂引擎 concat——它对一个输入是 shutil.move，
+        #    会把上一轮刚做好的归一化件搬走（1125 §3 那道护栏说的是同一件事）。
+        #    分组本身逐段跑 ffprobe，20 段就是 20 次外部进程，别贴着事件循环跑。
+        loop = asyncio.get_running_loop()
+        runs = await loop.run_in_executor(None, _group_by_signature, engine, list(paths))
+        inputs: List[str] = []
+        for idx, run in enumerate(runs):
+            if len(run) == 1:
+                inputs.append(run[0])
+                continue
+            dst = os.path.join(work_dir, f"run_{idx:02d}.mp4")
+            fail = await _engine_concat(engine, run, dst)
+            if fail:
+                return f"第 {idx + 1} 组（连续 {len(run)} 段同规格）预拼失败：{fail}"
+            inputs.append(dst)
+
+        # 2) 组数仍超上限 → 分批收拢（每批 ≤ 上限），直到末轮吃得下为止。
+        rounds = 0
+        while len(inputs) > MERGE_CONCAT_MAX_INPUTS:
+            rounds += 1
+            if rounds > 3:
+                return (
+                    f"分组后仍有 {len(inputs)} 路输入，分批 {rounds} 轮没收敛"
+                    "（这批素材规格太碎），放弃自动合并，请人工分集处理"
+                )
+            batched: List[str] = []
+            for i in range(0, len(inputs), MERGE_CONCAT_MAX_INPUTS):
+                chunk = inputs[i:i + MERGE_CONCAT_MAX_INPUTS]
+                if len(chunk) == 1:
+                    batched.append(chunk[0])
+                    continue
+                dst = os.path.join(work_dir, f"batch_{rounds}_{len(batched):02d}.mp4")
+                fail = await _engine_concat(engine, chunk, dst)
+                if fail:
+                    return f"分批拼接第 {rounds} 轮失败：{fail}"
+                batched.append(dst)
+            inputs = batched
+
+        if rounds and notes is not None:
+            notes.append(
+                f"混规格组数超过单次上限 {MERGE_CONCAT_MAX_INPUTS}，分 {rounds} 轮收拢后再拼"
+                "（多几轮重编码，画质按同一档 crf 计）"
+            )
+        return await _engine_concat(engine, inputs, out_path)
+    finally:
+        shutil.rmtree(work_dir, ignore_errors=True)
 
 
 def _nonempty(path: str) -> bool:
