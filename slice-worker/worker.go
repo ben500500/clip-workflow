@@ -575,6 +575,22 @@ func (w *Worker) claimLoop(ctx context.Context) {
 // startup 为 true 时额外输出 pending 数量/消息 ID 日志，满足「Worker 启动时对
 // pending 消息做 XAUTOCLAIM/至少打日志提示」的可观测要求。
 func (w *Worker) claimOnce(streams []string, minIdle time.Duration, startup bool) {
+	// 停用节点不得认领孤儿任务：主消费循环已有双源启停检查，但 PEL 恢复路径
+	// 此前完全绕过它 —— 2026-12-02 实测被停用的 180 节点仍认领了孤儿任务，
+	// 用陈旧引擎产出损坏片尾。这里与主循环保持一致，任一源判定停用即跳过认领。
+	if enabled, err := w.redis.IsNodeEnabled(w.config.NodeID); err == nil && !enabled {
+		if startup {
+			w.log("warn", "节点已被管理员停用（Redis 控制 key），跳过 PEL 认领")
+		}
+		return
+	}
+	if !w.getBackendEnabled() {
+		if startup {
+			w.log("warn", "节点已被管理员停用（后端心跳响应），跳过 PEL 认领")
+		}
+		return
+	}
+
 	claimed, err := w.redis.ClaimStaleTasks(streams, "workers", w.config.NodeID, minIdle)
 	if err != nil {
 		w.log("error", "PEL 认领失败: %v", err)

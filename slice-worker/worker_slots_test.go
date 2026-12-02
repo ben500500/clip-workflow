@@ -128,6 +128,71 @@ func TestClaimStaleTasksPreservesActiveLeaseOwner(t *testing.T) {
 	}
 }
 
+func TestClaimOnceSkipsWhenNodeDisabled(t *testing.T) {
+	redisURL := os.Getenv("TEST_REDIS_URL")
+	if redisURL == "" {
+		t.Skip("设置 TEST_REDIS_URL 后运行真实 Redis 停用节点认领回归")
+	}
+	r, err := NewRedisClient(redisURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+
+	suffix := fmt.Sprint(time.Now().UnixNano())
+	stream := "slice:test:disabled:" + suffix
+	taskID := "orphan-" + suffix
+	nodeID := "disabled-node-" + suffix
+	enabledKey := fmt.Sprintf("slice:node-enabled:%s", nodeID)
+	defer r.client.Del(r.ctx, stream, enabledKey, fmt.Sprintf("slice:task:%s", taskID))
+
+	if err := r.CreateConsumerGroup(stream, "workers"); err != nil {
+		t.Fatal(err)
+	}
+	data, err := json.Marshal(SliceTask{TaskID: taskID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r.client.XAdd(r.ctx, &redis.XAddArgs{Stream: stream, Values: map[string]interface{}{"data": string(data)}}).Err(); err != nil {
+		t.Fatal(err)
+	}
+	// 先由「崩溃前的消费者」读走，使消息停留在 PEL（孤儿任务场景）
+	if _, err := r.client.XReadGroup(r.ctx, &redis.XReadGroupArgs{Group: "workers", Consumer: "crashed-owner", Streams: []string{stream, ">"}, Count: 1}).Result(); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.client.HSet(r.ctx, fmt.Sprintf("slice:task:%s", taskID), "status", "pending").Err(); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(10 * time.Millisecond)
+
+	// 停用节点：claimOnce 必须完全不认领（2026-12-02 回归：停用节点仍在领孤儿任务）
+	if err := r.client.Set(r.ctx, enabledKey, "0", 0).Err(); err != nil {
+		t.Fatal(err)
+	}
+	w := &Worker{config: &Config{NodeID: nodeID, MaxConcurrent: 1}, redis: r}
+	w.backendEnabled.Store(true)
+	w.claimOnce([]string{stream}, time.Millisecond, true)
+	if got := w.activeTaskCount(); got != 0 {
+		t.Fatalf("停用节点不得认领孤儿任务，实际启动 %d 个", got)
+	}
+	pending, err := r.client.XPendingExt(r.ctx, &redis.XPendingExtArgs{Stream: stream, Group: "workers", Start: "-", End: "+", Count: 10}).Result()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pending) != 1 || pending[0].Consumer != "crashed-owner" {
+		t.Fatalf("停用节点不得抢走 PEL 所有权，实际 %+v", pending)
+	}
+
+	// 对照：同一消息确实可被认领（证明上面「没认领」是启停守卫的结果，而非消息不可认领）
+	claimed, err := r.ClaimStaleTasks([]string{stream}, "workers", "control-recovery", time.Millisecond)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(claimed) != 1 || claimed[0].Task.TaskID != taskID {
+		t.Fatalf("对照认领应拿到孤儿任务，实际 %+v", claimed)
+	}
+}
+
 func TestFreshTaskLeaseFilter(t *testing.T) {
 	now := time.Unix(1_800_000_000, 0)
 	cases := []struct {
