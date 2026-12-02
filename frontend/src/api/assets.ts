@@ -763,34 +763,6 @@ export interface AssetOutputListResult {
   items: AssetOutput[];
 }
 
-/** POST /assets/outputs/as-hook 的响应（复制到 hook/ 的每条一个 key） */
-export interface AssetOutputAsHookResult {
-  items: {
-    output_id: string;
-    /** 已是 hook/ 前缀的新 key，原成片不受影响 */
-    file_key: string;
-    file_name: string;
-    duration: number | null;
-    resolution: string | null;
-  }[];
-  message: string;
-}
-
-/** GET /assets/slice-history-picker 的响应（项目 → 剧集 → 两类历史） */
-export interface AssetSliceHistoryPickerResult {
-  groups: {
-    project_id: string | null;
-    project_name: string;
-    episodes: {
-      episode_id: string;
-      episode_title: string;
-      slices: { id: string; label: string; duration: number | null; resolution: string | null; created_at: string }[];
-      candidates: { id: string; label: string; duration: number | null; score: number | null; clip_type: string | null; created_at: string }[];
-    }[];
-  }[];
-  message: string;
-}
-
 /** 成片墙分组清单的一行（两级视图第一级，2026-11-07 用户口径） */
 export interface AssetOutputGroup {
   /** asset 模式＝素材 id；batch 模式＝批次 id（未挂批次＝"none"） */
@@ -3419,7 +3391,8 @@ export const assetApi = {
    * 失败整批 502 点名第几条。为什么要复制不引用：raw-preview 白名单不放 `asset/`
    * （引用则悬停预览 400），且删成片连桶对象删（引用＝给切片任务埋雷）。
    */
-  /** 「转去拼接 · 再加一段」的分组数据源（项目 → 剧集 → 切片历史＋选点历史；无权项目整组隐藏） */
+  /** 「转去拼接 · 再加一段」的分组数据源：项目 → 剧集 → ｛切片历史, 选点历史｝；
+   *  无权项目整组隐藏（数据隔离沿用切片线），切片/候选各取每剧集最近 30 条 */
   sliceHistoryPicker: (limitProjects?: number) =>
     client.get('/assets/slice-history-picker', { params: { limit_projects: limitProjects } }) as Promise<AssetSliceHistoryPickerResult>,
 
@@ -3428,21 +3401,6 @@ export const assetApi = {
 
   concat: (data: AssetConcatRequest) =>
     client.post('/assets/concat', data, { timeout: MODEL_WAIT_TIMEOUT }) as Promise<AssetConcatResult>,
-
-  /**
-   * 把成片墙勾选的豆包成片**复制**进 `hook/` 前缀（MinIO 服务端同桶复制，不落盘不转码），
-   * 返回的 file_key 可直接塞进切片详情的 hookVideoKeys——之后它就是一条普通钩子。
-   * 服务端校验：1～10 条、存在、有 file_key、kind ∉ (package, copy)；失败整批 502 并点名第几条。
-   */
-  /**
-   * 「转去拼接 · 再加一段」的分组数据源：项目 → 剧集 → ｛切片历史, 选点历史｝。
-   * 数据隔离沿用切片线（无权项目整组隐藏）；切片/候选各取每剧集最近 30 条。
-   */
-  sliceHistoryPicker: (limitProjects?: number) =>
-    client.get('/assets/slice-history-picker', { params: { limit_projects: limitProjects } }) as Promise<AssetSliceHistoryPickerResult>,
-
-  outputsAsHook: (outputIds: string[]) =>
-    client.post('/assets/outputs/as-hook', { output_ids: outputIds }) as Promise<AssetOutputAsHookResult>,
 
   // 素材详情：含全部文案候选、生产单、反推任务与反推文案稿正文
   getAsset: (assetId: string) =>
