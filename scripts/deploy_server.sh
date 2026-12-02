@@ -774,9 +774,17 @@ tag_last_good() {
   raw="$(ssh $SSH_OPTS "${REMOTE_USER}@${REMOTE_HOST}" "
     cd '$REMOTE_DIR' || exit 1
     for svc in $SERVICES; do
-      ref=\$(${COMPOSE_CMD} images \"\$svc\" --format json 2>/dev/null \\
-            | sed -n 's/.*\"Repository\":\"\([^\"]*\)\",\"Tag\":\"\([^\"]*\)\".*/\1:\2/p' | head -1)
-      if [ -z \"\$ref\" ]; then echo \"SKIP|\$svc||\"; continue; fi
+      # ① 先取**在跑容器**的镜像名（＝这次真正要备份的那份）。compose 的 images --format json
+      #    在「latest 刚被 build 顶掉、旧镜像转 dangling」时会把镜像 ID 当 Repository 返回，
+      #    \${ref%:*} 于是剥出字面量 sha256 → 目标名变成非法的 sha256:rollback-pre-…，
+      #    12-02 09:59 那轮九个服务全 FAIL（日志「一个回滚标签都没打上」），回滚预案又退化成
+      #    「从来没存在过」。容器一律 clip-<svc>（rpa_worker 例外，落②兜底）。
+      ref=\$(docker inspect -f '{{.Config.Image}}' \"clip-\$svc\" 2>/dev/null)
+      case \"\$ref\" in sha256:*|*@*|'') ref='' ;; esac
+      # ② 没有在跑容器的服务（alembic-migrate / 首次部署）才回落 compose 解析，并拒绝 ID 形态
+      [ -n \"\$ref\" ] || ref=\$(${COMPOSE_CMD} images \"\$svc\" --format json 2>/dev/null \\
+            | sed -n 's/.*\"Repository\":\"\([^\"]*\)\",\"Tag\":\"\([^\"]*\)\".*/\1:\2/p' | grep -v '^sha256:' | head -1)
+      case \"\$ref\" in sha256:*|'') echo \"SKIP|\$svc|\${ref:-<取不到>}|\"; continue ;; esac
       new=\"\${ref%:*}:rollback-pre-${suffix}\"
       if docker tag \"\$ref\" \"\$new\" 2>/dev/null; then echo \"TAG|\$svc|\$ref|\$new\"; else echo \"FAIL|\$svc|\$ref|\$new\"; fi
     done
