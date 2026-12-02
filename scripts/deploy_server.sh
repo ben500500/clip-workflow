@@ -569,7 +569,10 @@ compute_services() {
   fi
   if [ "$changed" = "ALL" ] || printf '%s\n' "$changed" | grep -q '^frontend/'; then
     svc="$svc frontend"
-    [ "${ASSET_STACK_ENABLED}" = "1" ] && svc="$svc asset-frontend"
+    # ASSET_STACK_ENABLED=1 时走同一份 asset overlay；否则只有单树双入口才单独补素材站前端
+    if [ "${ASSET_STACK_ENABLED}" = "1" ] || [ "${ASSET_FRONTEND_SAME_TREE:-0}" = "1" ]; then
+      svc="$svc asset-frontend"
+    fi
   fi
   # slice-worker/ 或 engines/ 变更 —— 都会改变 slice-worker 镜像内容
   # （engines/ 由 Dockerfile COPY 进镜像，见 sync-engines-to-worker.sh）
@@ -631,6 +634,24 @@ case "${DEPLOY_ASSET_STACK:-auto}" in
     ;;
   *) die "DEPLOY_ASSET_STACK 只能是 auto、0 或 1" ;;
 esac
+
+# 单树双入口（2026-12-02 方案 B）：asset-frontend 的 build context 由服务器 .env 的
+# ASSET_FRONTEND_CONTEXT 决定（compose 默认 ./frontend）。一旦它指回 ./frontend，
+# 素材站与主站就是同一棵源码树 —— 改了 frontend/ 却不同步重建 asset-frontend，
+# 素材站会永久停在上一个镜像（旧墙口/旧交互）。所以要把「frontend 变更」也接上它。
+# 只重建 asset-frontend 一个静态容器（独立 compose + --no-deps），不碰 asset-backend，
+# 也绝不把主 backend 翻成 ASSET_API_MODE=external。
+_ASSET_FE_CTX="$(ssh $SSH_OPTS "${REMOTE_USER}@${REMOTE_HOST}" \
+  "sed -n 's/^[[:space:]]*ASSET_FRONTEND_CONTEXT=//p' '$REMOTE_DIR/.env' 2>/dev/null | tail -1 | tr -d '\r\"'" 2>/dev/null || true)"
+[ -n "${_ASSET_FE_CTX}" ] || _ASSET_FE_CTX="./frontend"   # compose 默认值
+if [ "${_ASSET_FE_CTX}" = "./frontend" ]; then
+  ASSET_FRONTEND_SAME_TREE=1
+  log "素材站源码树: ${_ASSET_FE_CTX}（单树双入口，frontend/ 变更将连带重建 asset-frontend）"
+else
+  ASSET_FRONTEND_SAME_TREE=0
+  log "素材站源码树: ${_ASSET_FE_CTX}（独立树，frontend/ 变更不连带素材站）"
+fi
+
 COMPOSE_CMD="docker compose -f docker-compose.yml"
 if [ "${ASSET_STACK_ENABLED}" = "1" ]; then
   COMPOSE_CMD="${COMPOSE_CMD} -f docker-compose.asset.yml"
@@ -684,6 +705,21 @@ if [ -z "$SERVICES" ]; then
   SERVICES=""
 else
   log "需重建容器: $SERVICES"
+fi
+
+# 2.1 素材站前端单独走一条重建通道（单树双入口专用）。asset-frontend 定义在
+#     docker-compose.asset.yml 里：主 COMPOSE_CMD 不带它（服务不存在），而带上它
+#     又会让主 backend 的 environment 变成 ASSET_API_MODE=external（overlay 的副作用）。
+#     所以只在**独立 compose + --no-deps** 下重建这一个静态容器，其余服务照旧走主通道。
+MAIN_SVCS="$SERVICES"
+ASSET_FE_SVCS=""
+if [ "${ASSET_STACK_ENABLED}" != "1" ] && [ -n "$SERVICES" ]; then
+  _m=""; _a=""
+  for _s in $SERVICES; do
+    if [ "$_s" = "asset-frontend" ]; then _a="$_a $_s"; else _m="$_m $_s"; fi
+  done
+  MAIN_SVCS="$_m"
+  ASSET_FE_SVCS="$_a"
 fi
 
 # 2.5 重建前的内存闸门 —— 故意放在**同步之前**：不通过就这次一个文件都不动，
@@ -848,6 +884,7 @@ prune_rollback_tags() {
 if [ -n "$SERVICES" ]; then
   if [ "$DRY_RUN" = "1" ]; then
     log "[dry-run] 将重建容器: $SERVICES"
+    [ -n "$ASSET_FE_SVCS" ] && log "[dry-run] 其中 asset-frontend 走独立 compose + --no-deps（单树双入口，不动 asset-backend/主 backend）"
     log "[dry-run] 重建将在服务器侧排队: flock -w ${BUILD_LOCK_WAIT} ${BUILD_LOCK_FILE}；DEPLOY_NICE=${NICE_BUILD}（1=构建加 ionice -c2 -n7 nice -n10）"
     case " $SERVICES " in
       *" slice-worker "*) log "[dry-run] 将先在服务器执行 sync-engines-to-worker.sh（刷新构建副本）" ;;
@@ -875,9 +912,19 @@ if [ -n "$SERVICES" ]; then
     esac
 
     log "重建容器: $SERVICES"
-    # shellcheck disable=SC2086
-    heavy_run "cd ${REMOTE_DIR} && ${COMPOSE_CMD} up -d --build ${SERVICES}" \
-      || die "docker compose 重建失败（若上一行没有构建输出就直接失败，多半是等 ${BUILD_LOCK_WAIT}s 没抢到 ${BUILD_LOCK_FILE} —— 说明有另一场重建还在跑）"
+    # 4.1a 素材站前端（单树双入口）：独立 compose + --no-deps，只动这一个容器。
+    #      必须放在主 up 之前：它的 --build 会把 clip-asset-frontend:latest 顶到新镜像。
+    if [ -n "$ASSET_FE_SVCS" ]; then
+      log "重建素材站前端（单树双入口，独立 compose）: asset-frontend"
+      # shellcheck disable=SC2086
+      heavy_run "cd ${REMOTE_DIR} && docker compose -f docker-compose.yml -f docker-compose.override.yml -f docker-compose.asset.yml up -d --no-deps --build asset-frontend" \
+        || die "素材站前端 asset-frontend 重建失败（源码树 ${_ASSET_FE_CTX:-./frontend}，见 deploy 日志）"
+    fi
+    if [ -n "$MAIN_SVCS" ]; then
+      # shellcheck disable=SC2086
+      heavy_run "cd ${REMOTE_DIR} && ${COMPOSE_CMD} up -d --build ${MAIN_SVCS}" \
+        || die "docker compose 重建失败（若上一行没有构建输出就直接失败，多半是等 ${BUILD_LOCK_WAIT}s 没抢到 ${BUILD_LOCK_FILE} —— 说明有另一场重建还在跑）"
+    fi
 
     # 4.2 engines/ 变更且 backend 不在重建名单时：engines 对 clip-backend 是只读
     #     bind mount（/app/engines），文件已随同步生效，但 uvicorn 无 --reload，
@@ -931,12 +978,15 @@ else
 
   log "等待容器就绪..."
   sleep 5
-  if [ -n "$SERVICES" ]; then
+  if [ -n "$MAIN_SVCS" ]; then
     # shellcheck disable=SC2086
-    ssh $SSH_OPTS "${REMOTE_USER}@${REMOTE_HOST}" "cd '$REMOTE_DIR' && ${COMPOSE_CMD} ps $SERVICES" 2>&1 | tail -20
+    ssh $SSH_OPTS "${REMOTE_USER}@${REMOTE_HOST}" "cd '$REMOTE_DIR' && ${COMPOSE_CMD} ps ${MAIN_SVCS}" 2>&1 | tail -20
     log "校验最近错误日志..."
     # shellcheck disable=SC2086
-    ssh $SSH_OPTS "${REMOTE_USER}@${REMOTE_HOST}" "cd '$REMOTE_DIR' && ${COMPOSE_CMD} logs --since 2m $SERVICES 2>&1 | grep -iE 'error|traceback|panic|undefined|exception' | tail -10 || true"
+    ssh $SSH_OPTS "${REMOTE_USER}@${REMOTE_HOST}" "cd '$REMOTE_DIR' && ${COMPOSE_CMD} logs --since 2m ${MAIN_SVCS} 2>&1 | grep -iE 'error|traceback|panic|undefined|exception' | tail -10 || true"
+  fi
+  if [ -n "$ASSET_FE_SVCS" ]; then
+    ssh $SSH_OPTS "${REMOTE_USER}@${REMOTE_HOST}" "cd '$REMOTE_DIR' && docker compose -f docker-compose.yml -f docker-compose.override.yml -f docker-compose.asset.yml ps asset-frontend" 2>&1 | tail -6
   fi
 
   # 5.5 部署后端到端冒烟（2026-11-11 运维席 P1）。此前的「验证」只看 compose ps ＋
