@@ -20,6 +20,7 @@ import {
 } from '../components/assets/deskNotify';
 import { assetApi, type AssetJobInfo, type UiPreferences } from '../api/assets';
 import SimpleLibrary from '../components/assets/simple/SimpleLibrary';
+import { formatDateTime } from '../utils/format';
 
 const { Text, Paragraph } = Typography;
 
@@ -388,7 +389,8 @@ const AssetLibrary: React.FC = () => {
       if (!fnProduce) return <Tag color="orange">运营（投产职能已关）：不能开单投板——要投产找管理员在用户管理里开通</Tag>;
       return <Tag color="orange">运营：可导入、可反推文案、可审核过审、可出生产单与登记投板结果</Tag>;
     }
-    return <Tag color="blue">素材专员：可导入/读视频/出文案，不能审自己写的文案、不能出生产单（审核台与生产单只读）</Tag>;
+    if (!fnProduce) return <Tag color="orange">素材专员（投产职能已关）：不能投豆包——要投产找管理员在用户管理里开通</Tag>;
+    return <Tag color="blue">素材专员：可导入/读视频/出文案/投豆包，不能审核文案</Tag>;
   }, [fnProduce, fnReview, isAdmin, role]);
 
   // 用户口径 2026-11-09：页签按**业务流程顺序**排列并加编号——
@@ -468,6 +470,7 @@ const AssetLibrary: React.FC = () => {
           dispatchIds={dispatchIds}
           dispatchNotes={dispatchNotes}
           onGoToOutputs={() => setActiveTab('outputs')}
+          onDispatched={() => setReloadToken((n) => n + 1)}
           onDispatchConsumed={() => {
             setDispatchIds(null);
             setDispatchNotes([]);
@@ -489,6 +492,10 @@ const AssetLibrary: React.FC = () => {
           ownerDefault={scopeMine ? 'me' : 'all'}
           ownerSwitchable={canReview}
           active={activeTab === 'outputs'}
+          canCancel={canProduce}
+          canCancelOthers={role === 'admin' || role === 'operator'}
+          currentUserId={user?.id ?? null}
+          includeCreating
           onGoToProduction={() => setActiveTab('production')}
         />
       ),
@@ -610,8 +617,10 @@ const AssetLibrary: React.FC = () => {
         <SimpleLibrary
           scopeMine={scopeMine}
           canImport={canProduce}
-          canProduce={canReview && fnProduce}
+          canProduce={canProduce}
           canReview={canReview}
+          canCancel={canProduce}
+          canCancelOthers={role === 'admin' || role === 'operator'}
           isAdmin={isAdmin}
           userId={user?.id ?? null}
           reloadToken={reloadToken}
@@ -746,7 +755,7 @@ const AssetLibrary: React.FC = () => {
           dataSource={auditRows}
           pagination={{ pageSize: 20, showSizeChanger: false }}
           columns={[
-            { title: '时间', dataIndex: 'created_at', width: 150, render: (v: string) => (v || '').replace('T', ' ').slice(0, 19) },
+            { title: '时间', dataIndex: 'created_at', width: 150, render: (v: string) => formatDateTime(v) },
             { title: '操作人', dataIndex: 'operator_name', width: 110 },
             { title: '动作', dataIndex: 'action', width: 210 },
             { title: '对象', key: 'target', width: 170, render: (_: unknown, r: Record<string, unknown>) => `${r.target_type ?? ''} ${(r.target_id as string ?? '').slice(0, 13)}` },
