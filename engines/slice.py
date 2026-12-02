@@ -2030,6 +2030,16 @@ _TEXT_TTC_CANDIDATES = [
     "/usr/share/fonts/noto/NotoSansCJK-Regular.ttc",
 ]
 
+# macOS 节点（Apple Silicon Mac 做切片节点）通常没有 Noto/fontconfig 命中：这些 .ttc 的
+# **首个子字体**本身就是简体中文字面（fc-scan 实测：Hiragino Sans GB W3 / Songti SC /
+# PingFang SC），可直接 fontfile= 加载，不会像 Noto CJK ttc 那样默认取到日文字形。
+# Linux 机器上不存在这些路径 ⇒ 对 163/112 行为零影响。
+_MACOS_SC_TTC_CANDIDATES = [
+    "/System/Library/Fonts/PingFang.ttc",
+    "/System/Library/Fonts/Hiragino Sans GB.ttc",
+    "/System/Library/Fonts/Supplemental/Songti.ttc",
+]
+
 # 用 fc-match 动态解析 Noto Sans CJK SC 真实路径，避免依赖写死的发行版路径（Debian/Alpine 布局不同）。
 _FCMATCH_CMD = "fc-match"
 # 提取出的 SC 单字体缓存（避免每次调用都重复解析/提取）
@@ -2233,6 +2243,10 @@ def _resolve_drawtext_font() -> str:
     # ③ 兜底 A：有 Noto CJK 集合时用 fontconfig font= 精确匹配简体中文
     if _fontconfig_has_cjk_sc() or any(os.path.isfile(f) for f in _TEXT_TTC_CANDIDATES):
         return ":font=Noto Sans CJK SC"
+    # ③.5 macOS 兜底：首子字体即简体中文的 .ttc（Linux 无此路径，行为零变化）
+    for _mac_ttc in _MACOS_SC_TTC_CANDIDATES:
+        if os.path.isfile(_mac_ttc):
+            return f"fontfile={_mac_ttc}"
     # ④ 兜底 B：单字体文件
     _text_fontfile = next((f for f in _TEXT_SINGLE_FONT_CANDIDATES if os.path.isfile(f)), "")
     if _text_fontfile:
