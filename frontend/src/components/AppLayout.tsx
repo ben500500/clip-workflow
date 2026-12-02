@@ -35,6 +35,10 @@ import type { WorkerNode } from '../types';
 const { Header, Sider, Content } = Layout;
 const { Text } = Typography;
 
+// 与 BrowserRouter basename 同源（素材站 /asset-static/，主站空）。整页跳转必须带前缀，
+// 否则素材站里点「前往节点管理」会整页落到主站。
+const ROUTER_BASE = import.meta.env.BASE_URL.replace(/\/+$/, '');
+
 const allMenuItems = [
   {
     key: '/dashboard',
@@ -316,7 +320,7 @@ const WorkerStatusIcon: React.FC = () => {
         />
       )}
       <div style={{ textAlign: 'center', paddingTop: 4 }}>
-        <Button type="link" size="small" onClick={() => window.location.assign('/workers')}>
+        <Button type="link" size="small" onClick={() => window.location.assign(`${ROUTER_BASE}/workers`)}>
           前往节点管理 →
         </Button>
       </div>

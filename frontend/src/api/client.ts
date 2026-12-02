@@ -1,5 +1,11 @@
 import axios from 'axios';
 
+// 与 main.tsx 的 BrowserRouter basename 同源：素材站构建时 VITE_PUBLIC_BASE=/asset-static/，
+// 登录页在 /asset-static/login；主站仍是 /login。window.location.pathname 带前缀，
+// 不能再用裸 '/login' 比较（否则素材站 401 会跳回主站登录页）。
+const ROUTER_BASE = import.meta.env.BASE_URL.replace(/\/+$/, '');
+const LOGIN_PATH = `${ROUTER_BASE}/login`;
+
 const client = axios.create({
   baseURL: '/api',
   timeout: 60000,
@@ -53,8 +59,8 @@ client.interceptors.response.use(
       if (status === 401 && !error.config?.__isRetry && !error.config?.url?.includes('/auth/')) {
         // 没有 access_token 时直接跳转登录
         if (!localStorage.getItem('auth_token')) {
-          if (window.location.pathname !== '/login') {
-            window.location.href = '/login';
+          if (window.location.pathname !== LOGIN_PATH) {
+            window.location.href = LOGIN_PATH;
           }
           const detail = error.response.data?.detail || '未登录或登录已过期';
           return Promise.reject(new Error(detail));
@@ -77,8 +83,8 @@ client.interceptors.response.use(
             }
             // 刷新失败：清除并跳转登录
             localStorage.removeItem('auth_token');
-            if (window.location.pathname !== '/login') {
-              window.location.href = '/login';
+            if (window.location.pathname !== LOGIN_PATH) {
+              window.location.href = LOGIN_PATH;
             }
             return Promise.reject(new Error('登录已过期，请重新登录'));
           }
@@ -97,8 +103,8 @@ client.interceptors.response.use(
           });
         } catch (refreshErr) {
           localStorage.removeItem('auth_token');
-          if (window.location.pathname !== '/login') {
-            window.location.href = '/login';
+          if (window.location.pathname !== LOGIN_PATH) {
+            window.location.href = LOGIN_PATH;
           }
           return Promise.reject(new Error('登录已过期，请重新登录'));
         }
