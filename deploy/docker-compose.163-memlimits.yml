@@ -1,0 +1,53 @@
+# 内存限额覆盖层（方案 B）· 2026-11-12 由 qoder 生成
+# 为什么不写在 docker-compose.yml 里：deploy_server.sh 每次部署都整文件覆盖根 compose
+#   （SYNC_FILES=(docker-compose.yml nginx.conf) + md5 硬校验），写进去会被冲掉；
+#   本文件不在同步清单里，且 compose 在同目录无 -f 时自动加载（部署脚本正是裸 docker compose）。
+# 数值口径：clip 栈此刻是停的，没有本容器的真实峰值可测，按「同机同类角色实测峰值 × 余量 + 角色下限」定，
+#   刻意偏松以免误杀业务；一周后用 ~/163-memwatch 的采样收紧（见 163-ops 档案）。
+# 语义：只设 memory，Docker 默认 memory-swap = 2×memory（即还能吃等量的 4G swap），不会被立即 OOM。
+# 回滚：rm 本文件 + docker compose up -d（或 ~/163-memwatch/apply_limits.sh --unset）
+# 注意：将来 docker-compose.yml 删掉某个服务时，要同步删这里对应的一段，否则本文件会把它重新定义出来。
+services:
+  postgres:
+    deploy: { resources: { limits: { memory: 2G } } }
+  redis:
+    deploy: { resources: { limits: { memory: 512M } } }
+  minio:
+    deploy: { resources: { limits: { memory: 1G } } }
+  minio_init:
+    deploy: { resources: { limits: { memory: 256M } } }
+  backend:
+    deploy: { resources: { limits: { memory: 2G } } }
+    volumes:
+  beat:
+    deploy: { resources: { limits: { memory: 1G } } }
+  alembic-migrate:
+    deploy: { resources: { limits: { memory: 1G } } }
+  worker-video:
+    deploy: { resources: { limits: { memory: 2G } } }
+  worker-variant:
+    deploy: { resources: { limits: { memory: 2G } } }
+  worker-fast:
+    deploy: { resources: { limits: { memory: 2G } } }
+  worker-publish:
+    deploy: { resources: { limits: { memory: 1G } } }
+  worker-selection:
+    deploy: { resources: { limits: { memory: 1G } } }
+  worker-wechat-dl:
+    deploy: { resources: { limits: { memory: 1G } } }
+  worker-remotion:
+    deploy: { resources: { limits: { memory: 3G } } }  # 12-01 由 8G 降：容器 lifetime 峰值仅 231MB（现网 2 条 remotion 任务都是人工置失败，从未真渲染）
+  rpa_worker:
+    deploy: { resources: { limits: { memory: 3G } } }
+  slice-worker:
+    deploy: { resources: { limits: { memory: 3G } } }
+  slice-worker-2:
+    deploy: { resources: { limits: { memory: 3G } } }
+  frontend:
+    deploy: { resources: { limits: { memory: 256M } } }
+    volumes:
+      - ./mw-workbench.html:/usr/share/nginx/html/mw.html:ro
+  nginx:
+    deploy: { resources: { limits: { memory: 256M } } }
+  ollama:
+    deploy: { resources: { limits: { memory: 1G } } }  # 12-01 由 4G 降：无模型、19 天 0 次推理、lifetime 峰值 190MB；要恢复本地视觉需回抬 4~6G 并先 pull 模型
