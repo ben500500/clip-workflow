@@ -15,7 +15,6 @@ import AssetCardPicker from '../AssetCardPicker';
 import AssetOutputWall from '../AssetOutputWall';
 import { CategorySelect, splitCategoryName, useAssetCategories } from '../AssetCategoryBits';
 import { nudgeAssetJobBanner } from '../AssetJobBanner';
-import { withCrossOwnerConfirm, withCrossPersonConfirm } from '../crossPerson';
 import ScriptEditorDrawer, { type SaveKind } from './ScriptEditorDrawer';
 import { ThumbCell, VideoPreviewModal, useCoverMap } from './SimplePreviewBits';
 import { reportVerdict } from './scriptResult';
@@ -50,7 +49,7 @@ const fmtTime = (v: string | null | undefined): string => {
 
 /**
  * 后端取号被拦下时 502 话术里钉的标记（`misc.py` 的 `_HOOK_TAKE_MARKER`），冒号后是**缺口数**。
- * 与「替他人过审候选投产」同一套做法：话术里埋机器认得的串，不让前端猜中文错误文案。
+ * 话术里埋机器认得的串，不让前端猜中文错误文案。
  */
 const HOOK_TAKE_MARK = /【需要手工贴号:(\d+)】/;
 
@@ -74,8 +73,11 @@ interface Props {
   canImport: boolean;
   /** 投产职能＋角色：建单、投板 */
   canProduce: boolean;
-  /** 审核职能＋角色：轻量过审 */
+  /** 审核职能＋角色：成片墙的「我的／全部」切换 */
   canReview: boolean;
+  /** 删生产单入口：material/operator/admin；是否能删他人另由 canCancelOthers 控制。 */
+  canCancel: boolean;
+  canCancelOthers: boolean;
   isAdmin: boolean;
   /**
    * 批 T（11-24）全局「仅看自己」：true＝脚本库默认只摆「我写的＋我收藏的」（后端 owner=me 口径），
@@ -92,18 +94,12 @@ interface Props {
   onOpenFullTab: (tab: string) => void;
 }
 
-/** 脚本在库里的「一句话状态」：待审/已过审跟着载体走（送审才有载体） */
+/** 脚本在库里的「一句话状态」：已定稿即可投豆包 */
 const scriptStatus = (s: AssetScript): { text: string; color: string } => {
   if (s.state === 'retired') return { text: '已下架', color: 'default' };
   if (s.state === 'draft') return { text: '库稿', color: 'default' };
-  if (!s.carrier) return { text: '可投稿', color: 'blue' };
-  if (isApproved(s)) return { text: '已过审', color: 'green' };
-  return { text: '待审', color: 'orange' };
+  return { text: '可投豆包', color: 'green' };
 };
-
-function isApproved(s: AssetScript): boolean {
-  return s.state === 'ready' && !!s.carrier && (s.carrier.audit_status === 'approved' || s.carrier.audit_status === 'passed_edited');
-}
 
 // ─────────────────────────  导入钩子视频（链接／文件）＋原型  ─────────────────────────
 
@@ -164,11 +160,14 @@ const ImportHookModal: React.FC<ImportHookModalProps> = ({
         ) : (
           <Upload.Dragger
             multiple
-            accept="video/*"
+            accept="video/*,image/*"
             fileList={[]}
             beforeUpload={(f) => { setFiles((prev) => [...prev, f]); return false; }}
           >
             <p className="ant-upload-text">点击或拖拽视频文件到这里（可多选）</p>
+            <p className="ant-upload-hint" style={{ fontSize: 12 }}>
+              人物三视图／角色卡图片也可以拖进来：自动收进「角色卡」库并选进 ② 投豆包，不占素材、不计费
+            </p>
           </Upload.Dragger>
         )}
         {!!files.length && (
@@ -210,19 +209,20 @@ const ImportHookModal: React.FC<ImportHookModalProps> = ({
  *   那套拼接功能搬过来再放，别在中间态摆一张行列矩阵让人猜）。
  *   导入**不再是独立一屏**（11-24 用户：「那一小行的功能块直接放在脚本库的上方，
  *   这样就少一个 tab；名称不要叫"先弄到稿"，就叫"导入"」）——它是脚本库顶部的
- *   一张卡，与"收进脚本库""待过审""改稿·定稿"同屏，省掉一次页签往返。
+ *   一张卡，与"收进脚本库""改稿·定稿"同屏，省掉一次页签往返。
  *
- * 只折叠界面、不旁路逻辑：导入、反推、投产、投板全走五环同一个接口；钩子号、跨人确认、
+ * 只折叠界面、不旁路逻辑：导入、反推、投产、投板全走五环同一个接口；钩子号、费用确认、
  * 风险词闸都在后端。定稿冻结／生产载体见后端 assets/misc.py 脚本库段。
  */
 const SimpleLibrary: React.FC<Props> = ({
-  canImport, canProduce, canReview, isAdmin, scopeMine, userId, reloadToken, onOpenFullTab,
+  canImport, canProduce, canReview, canCancel, canCancelOthers, isAdmin, scopeMine, userId, reloadToken, onOpenFullTab,
 }) => {
   const cats = useAssetCategories();
   const [defaultCat, setDefaultCat] = useState<string | undefined>(undefined);
   const [busy, setBusy] = useState('');
   /** 分步页签（11-24 用户要求保留 tab 形式好分清步骤；导稿并入脚本库后只剩三步） */
   const [tab, setTab] = useState<'scripts' | 'produce' | 'outputs'>('scripts');
+  const [outputReloadToken, setOutputReloadToken] = useState(0);
 
   // ── 脚本库 ──
   // 默认**全部**（11-24 用户口径「默认是要能看到全部的」），全局开关打开才收成"我的"。
@@ -261,31 +261,9 @@ const SimpleLibrary: React.FC<Props> = ({
     return () => clearTimeout(t);
   }, [qInput]);
 
-  // ── 待过审（只有有审核职能的人看得到）：同事送审的脚本在这里点那一下 ──
-  // 口径跟「改稿·定稿」那张表同一个开关：选了「我的」就只留我写的∪我收藏的，
-  // 别在一屏里一半按开关筛、一半硬编 all（11-24 用户：「选择我的之后，
-  // 未定稿的即使不在我的收藏里也会展现」——漏的就是这里原先写死的 'all'）。
-  const [pending, setPending] = useState<AssetScript[]>([]);
-  const [pendingIds, setPendingIds] = useState<string[]>([]);
-  const fetchPending = useCallback(async () => {
-    if (!canReview) {
-      setPending([]);
-      return;
-    }
-    try {
-      const res = await assetApi.listScripts({
-        owner, owner_id: ownerFilter || undefined, carrier_status: 'pending', page_size: 100,
-      });
-      setPending(res.items || []);
-    } catch {
-      /* 待审数读不到不拦主流程 */
-    }
-  }, [canReview, owner, ownerFilter]);
-  useEffect(() => { void fetchPending(); }, [fetchPending, reloadToken]);
-
   const refreshAll = useCallback(
-    async () => { await Promise.all([fetchScripts(), fetchPending()]); },
-    [fetchScripts, fetchPending],
+    async () => { await fetchScripts(); },
+    [fetchScripts],
   );
 
   // ── 刚导入的钩子视频：记在 sessionStorage（按人隔离），反推出稿后收进脚本库 ──
@@ -363,6 +341,37 @@ const SimpleLibrary: React.FC<Props> = ({
           message.warning(`有 ${(res.skipped || []).length} 条没认出来：${(res.skipped || []).slice(0, 2).join('；')}`, 8);
         }
       } else if (files) {
+        // 图片（三视图/定妆照）不走素材导入（11-25 批 W：图片只进「角色卡」库），
+        // 就在这里直接收卡并选进 ②，省得用户照着报错提示再去找一遍入口。
+        const imageFiles = files.filter((f) => /\.(jpe?g|png|webp)$/i.test(f.name));
+        const videoFiles = files.filter((f) => !/\.(jpe?g|png|webp)$/i.test(f.name));
+        if (imageFiles.length) {
+          const cardRes = await assetApi.uploadCards(imageFiles);
+          const okCards = cardRes.items || [];
+          if (okCards.length) {
+            setCardIds((prev) => [
+              ...prev,
+              ...okCards.map((a) => a.id).filter((id) => !prev.includes(id)),
+            ]);
+            message.success(
+              `这 ${okCards.length} 张图已收进「角色卡」库，并自动选进「人物三视图」——到 ② 投豆包就能看到`,
+              8,
+            );
+          }
+          if ((cardRes.failed || []).length) {
+            message.error(
+              (cardRes.failed || []).map((f) => `${f.file_name}：${f.error}`).join('；'),
+              8,
+            );
+          }
+        }
+        if (!videoFiles.length) {
+          // 只传了图：导入这件事做完了，直接送去 ② 挑文案投产
+          setImportOpen(false);
+          setTab('produce');
+          return;
+        }
+        files = videoFiles;
         const res = await assetApi.uploadBatch(
           { files, name, max_duration: REVERSE_TIER, category_id: categoryId ?? undefined },
           setProgress,
@@ -382,11 +391,10 @@ const SimpleLibrary: React.FC<Props> = ({
       void fetchHooks();
 
       // 反推＝真金白银的一步：按钮本身是那一下确认（与五环 11-12「钱面下架」后同口径）
-      const ack = await withCrossPersonConfirm((c) => assetApi.analyzeBatch({
+      const ack = await assetApi.analyzeBatch({
         asset_ids: ids, max_duration: REVERSE_TIER, confirmed: true, force: isAdmin,
-        async_mode: true, cross_person_confirm: c || undefined,
-      }));
-      if (!ack) return; // 取消了「替他人批次花钱」的确认：素材已入库，没反推
+        async_mode: true,
+      });
       if (isAssetJobAck(ack)) {
         nudgeAssetJobBanner();
         message.success(`已导入 ${ids.length} 条，反推在后台跑——出稿后点「收进脚本库」`, 7);
@@ -437,9 +445,7 @@ const SimpleLibrary: React.FC<Props> = ({
   const genHooks = async (ids: string[], overwrite: boolean) => {
     setBusy('gen');
     try {
-      const res = await withCrossPersonConfirm((c) =>
-        assetApi.generateSummaries({ asset_ids: ids, async_mode: true, overwrite, cross_person_confirm: c }));
-      if (!res) return; // 取消了「替他人批次」确认：什么都不做
+      const res = await assetApi.generateSummaries({ asset_ids: ids, async_mode: true, overwrite });
       if (isAssetJobAck(res)) {
         // 回执只有任务号：去哪儿看让横幅说，别在这里猜跑没跑完
         message.success(res.message, 8);
@@ -509,59 +515,16 @@ const SimpleLibrary: React.FC<Props> = ({
     else setEditor({ open: true, script: row }); // 定稿被拦：切到刚存下的那条，接着改
   };
 
-  /** 送审：没有审核职能的账号走到这一步（等同事过审） */
-  const submitRows = async (rows: AssetScript[]) => {
-    if (!rows.length) return;
-    setBusy('submit');
-    try {
-      const sub = await assetApi.submitScripts(rows.map((r) => r.id));
-      reportVerdict(
-        sub.results,
-        `已送审 ${sub.results.filter((r) => r.ok).length} 条——等有审核职能的同事过审`,
-        '条送审',
-      );
-      setSelectedIds((prev) => prev.filter((id) => !rows.some((r) => r.id === id)));
-    } catch (e) {
-      message.error((e as Error).message || '送审没成');
-    } finally {
-      setBusy('');
-      await refreshAll();
-    }
-  };
-
-  /** 轻量过审：逐条带 ok，没过的点名（HTTP 200 ≠ 全过）。返回过审成功的脚本 id */
-  const approveRows = async (rows: AssetScript[]): Promise<string[]> => {
-    if (!rows.length) return [];
-    const ap = await assetApi.approveScripts(rows.map((r) => r.id));
-    const okIds = ap.results.filter((r) => r.ok).map((r) => r.script_id);
-    reportVerdict(ap.results, `已过审 ${okIds.length} 条`, '条过审');
-    return okIds;
-  };
-
-  const reviewPending = async (rows: AssetScript[]) => {
-    if (!rows.length) return;
-    setBusy('review');
-    try {
-      await approveRows(rows);
-      setPendingIds([]);
-    } catch (e) {
-      message.error((e as Error).message || '过审没成', 8);
-    } finally {
-      setBusy('');
-      await refreshAll();
-    }
-  };
-
   /**
    * 批 AB-2（11-25 用户「素材库增加批量删除」）：批量删除＝批量下架，和逐行
-   * 「下架」同一颗内核（软删，投过的记录留着对账）。同 approve/submit 口径，
-   * 接口 HTTP 200 ≠ 全删完——别人的脚本删不动，逐条点名，别让人以为清干净了。
+   * 「下架」同一颗内核（软删，投过的记录留着对账）。接口 HTTP 200 ≠ 全删完——
+   * 无删除权限的脚本会逐条点名，别让人以为清干净了。
    */
   const deleteRows = (rows: AssetScript[]) => {
     if (!rows.length) return;
     Modal.confirm({
       title: `删除选中的 ${rows.length} 条脚本？`,
-      content: '删除＝下架：不再出现在脚本库；投过的记录留着，对账查得到。别人写的脚本删不动，会逐条点名。',
+      content: '删除＝下架：不再出现在脚本库；投过的记录留着，对账查得到。无删除权限的脚本会逐条点名。',
       okText: '删除', okType: 'danger', cancelText: '算了',
       onOk: async () => {
         setBusy('retire');
@@ -592,8 +555,6 @@ const SimpleLibrary: React.FC<Props> = ({
     () => items.filter((s) => selectedIds.includes(s.id)),
     [items, selectedIds],
   );
-  const unapproved = selected.filter((s) => !isApproved(s));
-  const needReview = unapproved.length > 0;
 
   // 批 U（11-25）：自动取号被拦下时的「我自己贴号」退路。
   // 后端 502 话术开头钉着 `【需要手工贴号:N】`（misc.py 的 _HOOK_TAKE_MARKER），N＝还缺几个号。
@@ -604,14 +565,12 @@ const SimpleLibrary: React.FC<Props> = ({
 
   /** 真发一枪。`hookCodes`＝人工贴的号（只在自动取号没凑齐那一批用） */
   const runProduce = async (rows: AssetScript[], hookCodes: string[] | null) => {
-    const res = await withCrossOwnerConfirm((c) => assetApi.produceFromScripts({
+    const res = await assetApi.produceFromScripts({
       script_ids: rows.map((s) => s.id),
       board_total: boardTotal,
       card_asset_ids: cardIds.length ? cardIds : null,
-      cross_person_confirm: c,
       ...(hookCodes && hookCodes.length ? { hook_codes: hookCodes } : {}),
-    }));
-    if (!res) return false; // 取消了「替他人过审候选投产」的确认
+    });
     const sent = res.results.some((r) => r.ok);
     reportVerdict(res.results, res.message, '条投出');
     nudgeAssetJobBanner();
@@ -619,15 +578,17 @@ const SimpleLibrary: React.FC<Props> = ({
     // 批 V 需求①（11-25 用户：「投了豆包之后，豆包界面上的那些记录就可以清除了，
     // 比如说上传的三视图，或者选的文案等」）：真投出去了就把这一屏的输入擦干净——
     // 卡还挂着、版数还停在上一批的数，回到 ② 时容易当成「上一批没投完」再点一次，
-    // 而重复点这一次就是**重复占当天号池**。只在至少投出去一条时清：闸门全挡下的
+    // 而重复点这一次就是重复发起生产。只在至少投出去一条时清：闸门全挡下的
     // 那一批是要改完重投的，卡和号得留着。
     if (sent) {
       setCardIds([]);
       setBoardTotal(1);
       setHookText('');
     }
-    // 投完直接把人带到 ③：这步之后能看的只有等片，别让他在 ② 空等（11-24 分步页签）
-    if (sent) setTab('outputs');
+    if (sent) {
+      setOutputReloadToken((n) => n + 1);
+      setTab('outputs');
+    }
     return true;
   };
 
@@ -647,37 +608,18 @@ const SimpleLibrary: React.FC<Props> = ({
 
   const doProduce = async () => {
     if (!selected.length) return;
-    if (unapproved.length && !canReview) {
-      // 没有审核职能：这一下只能是送审
-      await submitRows(unapproved);
-      return;
-    }
     setBusy('produce');
-    let target: AssetScript[] = [];
     try {
-      let approvedNow = selected.filter(isApproved);
-      if (unapproved.length) {
-        const okIds = await approveRows(unapproved);
-        approvedNow = [...approvedNow, ...unapproved.filter((s) => okIds.includes(s.id))];
-        if (!approvedNow.length) return; // 一条都没过：原因已经在弹窗里点名了
-      }
-      target = approvedNow;
-      await runProduce(approvedNow, null);
+      await runProduce(selected, null);
     } catch (e) {
-      if (!offerHookPaste(e, target)) message.error((e as Error).message || '投豆包没成功', 8);
+      if (!offerHookPaste(e, selected)) message.error((e as Error).message || '投豆包没成功', 8);
     } finally {
       setBusy('');
       await refreshAll();
     }
   };
 
-  const primaryLabel = !selected.length
-    ? '投豆包'
-    : needReview && !canReview
-      ? `送审（${selected.length}）`
-      : needReview
-        ? `轻量过审并投豆包（${selected.length}）`
-        : `投豆包（${selected.length}）`;
+  const primaryLabel = selected.length ? `投豆包（${selected.length}）` : '投豆包';
 
   // 贴号框点「贴上并重发」：本地校验只挡明显填错（数量／重号），库里撞号仍由后端点名。
   // 重发这一枪仍可能报「还差 N 个」（比如管理员只给了一半），所以失败时照原路把缺口数刷新。
@@ -710,10 +652,9 @@ const SimpleLibrary: React.FC<Props> = ({
   const coverIds = useMemo(() => {
     const ids: Array<string | null | undefined> = hookAssets.map((a) => a.id);
     items.forEach((s) => ids.push(s.origin_asset_id));
-    pending.forEach((s) => ids.push(s.origin_asset_id));
     selected.forEach((s) => ids.push(s.origin_asset_id));
     return ids;
-  }, [hookAssets, items, pending, selected]);
+  }, [hookAssets, items, selected]);
   const { cover: covers, loading: coversLoading } = useCoverMap(coverIds);
   const [play, setPlay] = useState<{ assetId: string; title: string } | null>(null);
   const previewOf = (assetId: string | null | undefined, title: string, height = 56) => (
@@ -768,7 +709,7 @@ const SimpleLibrary: React.FC<Props> = ({
     },
     {
       title: (
-        <Tooltip title="收藏＝把这条挪进「仅看自己」的清单，下次能直接找到并勾去投。只是让你看得到，不代表你能改它——别人的定稿要动，打开后另存一份草稿。">
+        <Tooltip title="收藏＝把这条挪进「仅看自己」的清单，下次能直接找到并勾去投。收藏只改变可见范围，不授予修改权限；要改动请先另存为草稿。">
           <span>收藏</span>
         </Tooltip>
       ),
@@ -886,9 +827,6 @@ const SimpleLibrary: React.FC<Props> = ({
             >
               定稿
             </Button>
-          )}
-          {r.state === 'ready' && !r.carrier && !canReview && (
-            <Button size="small" type="link" onClick={() => void submitRows([r])}>送审</Button>
           )}
           <Button
             size="small" type="link" danger icon={<StopOutlined />}
@@ -1077,79 +1015,14 @@ const SimpleLibrary: React.FC<Props> = ({
     </>
   );
 
-  // ── ① 脚本库：导入 ＋ 改稿 · 定稿（· 待过审）──
+  // ── ① 脚本库：导入 ＋ 改稿 · 定稿 ──
   const paneScripts = (
     <Space direction="vertical" size={12} style={{ width: '100%' }}>
       {importBlock}
       <Text type="secondary" style={{ fontSize: 12 }}>
-        打开改到满意点「定稿」，<Text strong>只有定稿的脚本能投豆包</Text>；
+        打开改到满意点「定稿」，<Text strong>定稿后无需送审，可直接投豆包</Text>；
         改一份已定稿的会派生新草稿，投过的稿子不会被覆盖。
       </Text>
-      {/* 待过审（只有有审核职能的人看得到） */}
-      {canReview && !!pending.length && (
-        <Card
-          size="small"
-          title={(
-            <Space size={6}>
-              待过审
-              <Badge count={pending.length} color="orange" showZero={false} />
-              <Text type="secondary" style={{ fontSize: 12, fontWeight: 400 }}>同事送审的脚本，过审后他能自己投</Text>
-            </Space>
-          )}
-        >
-          <Table
-            rowKey="id"
-            size="small"
-            pagination={false}
-            dataSource={pending}
-            rowSelection={{ selectedRowKeys: pendingIds, onChange: (keys) => setPendingIds(keys.map(String)) }}
-            columns={[
-              {
-                title: '预览',
-                key: 'preview',
-                width: 62,
-                render: (_: unknown, r) => previewOf(r.origin_asset_id, r.name),
-              },
-              { title: '脚本', dataIndex: 'name', ellipsis: true, render: (v: string, r) => (
-                  <Space size={4}>
-                    <Text strong>{v}</Text>
-                    {/* 批 X：镜像候选行（出文案/导入同步落进脚本库的那条）在待过审区也要认得出 */}
-                    {r.source_kind === 'mirror' && <Tag color="purple" style={{ marginInlineEnd: 0 }}>候选</Tag>}
-                  </Space>
-                ) },
-              { title: '谁的', dataIndex: 'owner_name', width: 100 },
-              {
-                title: '原型',
-                dataIndex: 'category_name',
-                width: 150,
-                ellipsis: true,
-                render: (v: string | null) => (v ? splitCategoryName(v).short : '未选'),
-              },
-            ]}
-          />
-          <div style={{ marginTop: 8 }}>
-            <Button
-              size="small"
-              type="primary"
-              loading={busy === 'review'}
-              disabled={!pendingIds.length || busy !== ''}
-              onClick={() => void reviewPending(pending.filter((p) => pendingIds.includes(p.id)))}
-            >
-              过审选中的 {pendingIds.length} 条
-            </Button>
-            <Button
-              size="small"
-              type="link"
-              disabled={busy !== ''}
-              onClick={() => {
-                setPendingIds(pending.map((p) => p.id));
-              }}
-            >
-              全选
-            </Button>
-          </div>
-        </Card>
-      )}
 
       {/* 脚本库表格 */}
       <Card
@@ -1227,7 +1100,7 @@ const SimpleLibrary: React.FC<Props> = ({
     </Space>
   );
 
-  // ── ② 投豆包：勾脚本 → 三视图 → 出几版 → （轻量过审）投 ──
+  // ── ② 投豆包：勾脚本 → 三视图 → 出几版 → 投 ──
   const paneProduce = (
     <Space direction="vertical" size={12} style={{ width: '100%' }}>
       <Text type="secondary" style={{ fontSize: 12 }}>
@@ -1281,7 +1154,7 @@ const SimpleLibrary: React.FC<Props> = ({
             <AssetCardPicker value={cardIds} onChange={setCardIds} active />
           </div>
           <Space size={8} wrap>
-            <Tooltip title={hint || '投出去占当天号池额度（一个脚本一个钩子号）；约 25 分钟出片，投完自动跳到 ③ 看成片'}>
+            <Tooltip title={hint || '一个脚本配一个钩子编号；约 25 分钟出片，投完自动跳到 ③ 看成片'}>
               <Button
                 type="primary"
                 danger
@@ -1312,10 +1185,14 @@ const SimpleLibrary: React.FC<Props> = ({
       />
       <AssetOutputWall
         key="simple-outputs"
-        reloadToken={reloadToken}
+        reloadToken={reloadToken + outputReloadToken}
         ownerDefault="all"
         ownerSwitchable={canReview}
         active={tab === 'outputs'}
+        canCancel={canCancel}
+        canCancelOthers={canCancelOthers}
+        currentUserId={userId}
+        includeCreating
         onGoToProduction={() => onOpenFullTab('production')}
       />
     </Space>
@@ -1327,7 +1204,7 @@ const SimpleLibrary: React.FC<Props> = ({
         activeKey={tab}
         onChange={(k) => setTab(k as typeof tab)}
         items={[
-          { key: 'scripts', label: tabLabel('①', '脚本库', pending.length), children: paneScripts },
+          { key: 'scripts', label: tabLabel('①', '脚本库'), children: paneScripts },
           { key: 'produce', label: tabLabel('②', '投豆包', selected.length), children: paneProduce },
           { key: 'outputs', label: '③ 看成片', children: paneOutputs },
         ]}

@@ -48,7 +48,7 @@ import uuid
 from datetime import datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 try:  # 允许在未安装 pytest 的环境下直接 python 运行
     import pytest  # noqa: F401
@@ -114,6 +114,7 @@ with _EnvOverride(_TEST_ENV):
     from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
     from app.api import assets as assets_api
+    from app.asset_main import create_asset_app
     from app.auth import get_password_hash
     from app.config import settings
     from app.database import Base
@@ -139,6 +140,7 @@ with _EnvOverride(_TEST_ENV):
         AssetOutput,
         AssetOverlayPreset,
         AssetProduction,
+        AssetScript,
         AssetSummary,
         JB_QUEUED,
         JB_RUNNING,
@@ -263,9 +265,9 @@ async def _bootstrap():
         await s.commit()
 
 
-async def _client_and_headers():
-    """一个 client + 三个角色的 Authorization 头。"""
-    client = AsyncClient(transport=ASGITransport(app=app), base_url="http://test", timeout=30)
+async def _client_and_headers(target_app=None):
+    """一个 client + 三个角色的 Authorization 头；可指定主 app 或独立 asset app。"""
+    client = AsyncClient(transport=ASGITransport(app=target_app or app), base_url="http://test", timeout=30)
     headers = {}
     for name, key in ((MATERIAL_USER, "material"), (OPERATOR_USER, "operator"), (ADMIN_USER, "admin")):
         r = await client.post("/api/auth/login", json={"username": name, "password": PASSWORD})
@@ -291,6 +293,87 @@ async def _row_of(model, row_id):
     """按 id 回读一行（`_rows` 返回的是已 detach 的旧快照，改完状态再拿它会读到写回前的值）。"""
     async with dbmod.async_session_factory() as s:
         return await s.get(model, uuid.UUID(str(row_id)))
+
+
+@pytest.mark.asyncio
+async def test_standalone_asset_app_has_auth_and_only_asset_business_routes():
+    """独立入口能独立登录/访问素材库，但不能借它访问主系统业务路由。"""
+    await _bootstrap()
+    standalone = create_asset_app(run_job_sweep=False)
+    client, headers = await _client_and_headers(standalone)
+
+    assert (await client.get("/api/health")).json() == {
+        "status": "ok", "service": "clip-asset-backend"
+    }
+    assert (await client.get("/api/assets/scripts", headers=headers["material"])).status_code == 200
+    assert (await client.get("/api/assets/scripts")).status_code == 401
+    me = await client.get("/api/auth/me", headers=headers["material"])
+    assert me.status_code == 200 and me.json()["username"] == MATERIAL_USER
+    assert "/api/auth/refresh" in standalone.openapi()["paths"]
+    # SQLite 夹具的 expires_at 为 naive UTC，主 auth 的 refresh 比较面向 Postgres；
+    # 本用例只钉独立入口的会话路由集合，不重复验证主登录模块的数据库适配。
+    assert (await client.get("/api/projects", headers=headers["admin"])).status_code == 404
+
+    # 独立 API 不接管主系统用户/角色/职能管理，也不能顺手暴露改密入口。
+    assert (await client.get("/api/auth/users", headers=headers["admin"])).status_code == 404
+    assert (await client.post("/api/auth/register", headers=headers["admin"], json={})).status_code == 404
+    assert (await client.put("/api/auth/profile", headers=headers["admin"], json={})).status_code == 404
+    assert (await client.post("/api/auth/logout", headers=headers["material"])).status_code == 200
+
+
+def test_external_main_app_does_not_register_asset_routes():
+    """在干净解释器里构建 external 主 app，防止全局 app 的 embedded 状态掩盖漏配。"""
+    env = os.environ.copy()
+    env.update(_TEST_ENV)
+    env["ASSET_API_MODE"] = "external"
+    probe = (
+        "import json; from app.main import app; "
+        "print(json.dumps(sorted(app.openapi()['paths'])))"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", probe],
+        cwd=BACKEND_ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert result.returncode == 0, result.stderr
+    paths = json.loads(result.stdout.strip().splitlines()[-1])
+    assert any(path.startswith("/api/projects") for path in paths)
+    assert not any(path.startswith("/api/assets") for path in paths)
+
+
+@pytest.mark.asyncio
+async def test_asset_startup_sweep_has_one_owner_per_mode():
+    """embedded 由主 app 清扫；external 主 app 不碰，独立 asset-api 才清扫。"""
+    import app.asset_main as asset_main
+
+    standalone = create_asset_app(run_job_sweep=False)
+    with patch.object(assets_api, "sweep_interrupted_asset_jobs", new_callable=AsyncMock) as sweep, \
+            patch.object(asset_main, "close_db", new_callable=AsyncMock):
+        async with standalone.router.lifespan_context(standalone):
+            pass
+        sweep.assert_not_awaited()
+
+    standalone = create_asset_app(run_job_sweep=True)
+    with patch.object(assets_api, "sweep_interrupted_asset_jobs", new_callable=AsyncMock) as sweep, \
+            patch.object(asset_main, "close_db", new_callable=AsyncMock):
+        async with standalone.router.lifespan_context(standalone):
+            pass
+        sweep.assert_awaited_once()
+
+    with patch.object(settings, "ASSET_API_MODE", "external"), \
+            patch("app.main.init_db", new_callable=AsyncMock), \
+            patch("app.main._create_seed_users", new_callable=AsyncMock), \
+            patch("app.main._create_seed_platform_profiles", new_callable=AsyncMock), \
+            patch("app.main._create_seed_alert_rules", new_callable=AsyncMock), \
+            patch("app.main._sweep_wechat_dl_zombies_at_startup", new_callable=AsyncMock), \
+            patch("app.main._sweep_asset_jobs_at_startup", new_callable=AsyncMock) as main_sweep, \
+            patch("app.main.close_db", new_callable=AsyncMock):
+        async with app.router.lifespan_context(app):
+            pass
+        main_sweep.assert_not_awaited()
 
 
 async def _import(client, h, links, **extra):
@@ -1156,7 +1239,7 @@ def test_resolve_charges_only_paid_channels_and_never_double_pays():
              patch("app.api.assets._query_zhiling_balance_detail", _fake_balance(0.0)):
             blocked = await client.post(
                 "/api/assets/resolve",
-                json={"asset_ids": [by_url[SHARE_3]], "cross_person_confirm": True}, headers=ha)
+                json={"asset_ids": [by_url[SHARE_3]]}, headers=ha)
         assert blocked.status_code == 409, blocked.text
         assert blocked.json()["detail"]["code"] == "ASSET_BALANCE_BLOCKED"
         assert calls == [SHARE_3], "挡下了就不该再发外呼"
@@ -1199,15 +1282,9 @@ def test_analyze_blocked_requires_admin_force():
         with patch("app.api.assets._query_zhiling_balance_detail", _fake_balance(0.01)), \
              patch("app.api.assets.create_prompt_task", AsyncMock(return_value=_fake_prompt_task())) as cpt:
             # 11-03 取消隔离：operator 也能对素材专员的素材发起反推（旧口径这里 404）；
-            # 11-06 拍板②后跨人扣费多一道确认闸——不带确认 400 白话点名，带上才继续走钱闸
-            unconfirmed_cross = await client.post(
-                "/api/assets/analyze/batch", json=payload, headers=h["operator"])
-            assert unconfirmed_cross.status_code == 400, unconfirmed_cross.text
-            assert "替他人批次花钱" in unconfirmed_cross.json()["detail"]
-            # 但**钱**的闸门不分人 —— 余额不足照样 409，一次外部提交都不发
+            # 11-27 取消跨人确认：直接走统一的余额闸门
             cross = await client.post(
-                "/api/assets/analyze/batch",
-                json={**payload, "cross_person_confirm": True}, headers=h["operator"])
+                "/api/assets/analyze/batch", json=payload, headers=h["operator"])
             assert cross.status_code == 409, cross.text
             assert cross.json()["detail"]["code"] == "ASSET_BALANCE_BLOCKED"
             cpt.assert_not_awaited()
@@ -1221,13 +1298,13 @@ def test_analyze_blocked_requires_admin_force():
 
             admin_no_force = await client.post(
                 "/api/assets/analyze/batch",
-                json={**payload, "cross_person_confirm": True}, headers=h["admin"])
+                json={**payload}, headers=h["admin"])
             assert admin_no_force.status_code == 409, "admin 不表决心也不放行"
             assert cpt.await_count == 0
 
             admin_force = await client.post(
                 "/api/assets/analyze/batch",
-                json={**payload, "force": True, "cross_person_confirm": True}, headers=h["admin"])
+                json={**payload, "force": True}, headers=h["admin"])
             assert admin_force.status_code == 200, admin_force.text
             assert admin_force.json()["gate"]["level"] == "blocked"
             assert len(admin_force.json()["results"]) == 1
@@ -1266,12 +1343,12 @@ def test_analyze_need_approval_only_admin_with_confirmation():
 
             admin_unconfirmed = await client.post(
                 "/api/assets/analyze/batch",
-                json={**payload, "cross_person_confirm": True}, headers=h["admin"])
+                json={**payload}, headers=h["admin"])
             assert admin_unconfirmed.status_code == 409, "admin 也要先确认成本"
 
             ok = await client.post(
                 "/api/assets/analyze/batch",
-                json={**payload, "confirmed": True, "cross_person_confirm": True},
+                json={**payload, "confirmed": True},
                 headers=h["admin"])
             assert ok.status_code == 200, ok.text
             assert cpt.await_count == 1
@@ -2434,14 +2511,15 @@ def test_produce_blocks_unapproved_and_caps_n():
             resp = await client.post(
                 "/api/assets/produce",
                 json={
-                    "summary_ids": [clean_id], "n": 3, "accounts": 2, "duration": 10,
+                    "summary_ids": [clean_id], "n": 3, "duration": 10,
                     "hook_codes": ["7C0B1", "7C0B2", "7C0B3"], "recommended_title_count": 4,
                     "character_card_key": "asset-cards/card-1.jpg",
                 },
                 headers=ho)
         assert resp.status_code == 200, resp.text
         assert resp.json()["created"] == 3
-        assert resp.json()["capacity_hint"]["days"] == 1
+        assert not {"capacity_hint", "board_capacity", "capacity"} & resp.json().keys(), \
+            "免费投产不再返回任何产能/号池提示"
         # P1 #19：字数软校验字段必须在成功响应里出现。替身给的是「标题1…K」短标题，
         # 预算内 → 空清单；有超支的也只是多几条 warning，**不拦投产**（见 title_budget 单测）
         assert resp.json()["title_warnings"] == []
@@ -2544,7 +2622,8 @@ def test_produce_flags_drift_when_model_rewrites_the_copy():
         drift_items = [i for i in ex["items"] if i["drift"]]
         assert len(drift_items) == 5 and all(i["drift_reason"] for i in drift_items)
         assert [i for i in ex["items"] if not i["drift"]][0]["drift_reason"] is None
-        assert ex["capacity"]["capacity_per_day"] == 4 * settings.ASSET_DOUBAO_PER_ACCOUNT_PER_DAY
+        assert not {"capacity_hint", "board_capacity", "capacity"} & ex.keys(), \
+            "免费导出只报真实生产单，不再返回产能/号池提示"
 
         # 重头再来：序号接着排，历史不覆盖（交付对账要能追到每一版）
         with patch("app.api.assets._call_autoclip", _fake_autoclip()):
@@ -2570,8 +2649,8 @@ def test_produce_flags_drift_when_model_rewrites_the_copy():
     _run(_scenario())
 
 
-def test_produce_board_channel_validation_and_capacity():
-    """后台板口径的四条校验：时长、board_total、编号、当日投放量软提示（B-1/B-4/B-8）。"""
+def test_produce_board_channel_validation_without_capacity_hint():
+    """后台板口径的校验照旧；免费投产不返回容量提示，也不因投板量拒绝建单。"""
     _run(_bootstrap())
 
     async def _scenario():
@@ -2620,21 +2699,19 @@ def test_produce_board_channel_validation_and_capacity():
                 "/api/assets/produce", json={"summary_ids": [sid], "n": 1, "expand": False}, headers=ho)
         assert any("expand=false 的裸单不许投" in w for w in naked.json()["warnings"])
 
-        # B-8：软提示不硬限——把上限调到 2，投 3 条仍然成功，但要提示分日
-        old_cap = settings.ASSET_BOARD_DAILY_SOFT_CAP
-        settings.ASSET_BOARD_DAILY_SOFT_CAP = 2
-        try:
-            with patch("app.api.assets._call_autoclip", _fake_autoclip()):
-                heavy = await client.post(
-                    "/api/assets/produce",
-                    json={"summary_ids": [sid], "n": 3, "board_total": 4}, headers=ho)
-            assert heavy.status_code == 200, "产能不限：软闸门不许拒绝"
-            cap = heavy.json()["board_capacity"]
-            assert cap["planned"] == 12 and cap["over_cap"] > 0
-            assert cap["advisory"] and "号池实测" in cap["advisory"] and "分日" in cap["advisory"]
-            assert any("号池实测" in w for w in heavy.json()["warnings"])
-        finally:
-            settings.ASSET_BOARD_DAILY_SOFT_CAP = old_cap
+        # 免费投产不设软线：12 条板上量照常建单，响应不带任何容量提示。
+        with patch("app.api.assets._call_autoclip", _fake_autoclip()):
+            heavy = await client.post(
+                "/api/assets/produce",
+                json={"summary_ids": [sid], "n": 3, "board_total": 4}, headers=ho)
+        assert heavy.status_code == 200, heavy.text
+        heavy_body = heavy.json()
+        assert heavy_body["created"] == 3
+        assert heavy_body["board"]["tasks"] == 3
+        assert heavy_body["board"]["board_total"] == 4
+        assert heavy_body["board"]["planned_rows"] == 12
+        assert not {"capacity_hint", "board_capacity", "capacity"} & heavy_body.keys(), heavy_body
+        assert await _count(AssetProduction) == 5, "两条裸单 + 三条多版单都照常落库"
         await client.aclose()
 
     _run(_scenario())
@@ -3084,7 +3161,7 @@ def test_revoking_approval_supersedes_orders_and_bans_export():
         # 覆盖重生成：候选挂着生产单（含作废单）→ 必须拒绝，不能 FK CASCADE 静默删单
         boom = await client.post(
             "/api/assets/summaries/generate",
-            json={"asset_ids": [asset_id], "overwrite": True, "cross_person_confirm": True}, headers=ha)
+            json={"asset_ids": [asset_id], "overwrite": True}, headers=ha)
         assert boom.status_code == 200
         refused_row = boom.json()["results"][0]
         assert refused_row["created"] == 0 and "连坐删单" in refused_row["error"]
@@ -3098,7 +3175,7 @@ def test_revoking_approval_supersedes_orders_and_bans_export():
         with patch("app.api.assets._call_autoclip", _fake_autoclip()):
             again = await client.post(
                 "/api/assets/summaries/generate",
-                json={"asset_ids": [asset_id], "overwrite": True, "cross_person_confirm": True},
+                json={"asset_ids": [asset_id], "overwrite": True},
                 headers=ha)
         assert again.status_code == 200, again.text
         deletes = await _rows(AuditLog, AuditLog.action == "asset.summary.delete")
@@ -3484,9 +3561,24 @@ def test_production_status_writeback_and_dispatch_counts():
             json={"ids": ids[:2], "status": "queued", "board_tid": "T-1"}, headers=ho)
         assert tid_many.status_code == 400 and "逐条" in tid_many.json()["detail"]
 
-        # 正常：第 1 条投上板
-        q = await client.post("/api/assets/productions/status",
-                              json={"ids": [ids[0]], "status": "queued", "board_tid": "T-9001"}, headers=ho)
+        # 正常：第 1 条投上板。回写口也必须锁住旧状态，不能与删单/回收竞态覆盖。
+        from sqlalchemy import event
+        from sqlalchemy.sql import Select
+        status_locks = []
+
+        def capture_status_select(state):
+            statement = state.statement
+            if isinstance(statement, Select) and AssetProduction.__tablename__ in str(statement):
+                status_locks.append(getattr(statement, "_for_update_arg", None))
+
+        session_class = dbmod.async_session_factory.class_.sync_session_class
+        event.listen(session_class, "do_orm_execute", capture_status_select)
+        try:
+            q = await client.post("/api/assets/productions/status",
+                                  json={"ids": [ids[0]], "status": "queued", "board_tid": "T-9001"}, headers=ho)
+        finally:
+            event.remove(session_class, "do_orm_execute", capture_status_select)
+        assert any(arg is not None for arg in status_locks), "状态回写读取旧状态必须加行锁"
         assert q.status_code == 200, q.text
         assert q.json()["updated"] == 1 and q.json()["results"][0]["attempts"] == 1
         first_row = await _row_of(AssetProduction, ids[0])
@@ -3597,13 +3689,11 @@ def test_production_status_writeback_and_dispatch_counts():
 
 
 def test_dispatch_today_counts_uses_board_rows_not_row_count():
-    """`dispatch.today` 的**单位**必须钉在「号池吃掉的条数」（Σ board_total），不是生产单行数。
+    """`dispatch.today` 的单位钉在「号池吃掉的条数」（Σ board_total），不是生产单行数。
 
-    软提示线 `ASSET_BOARD_DAILY_SOFT_CAP` 是「条/日」（实测 ≈120 条出片），
-    而一张板 `total=3` 就是 3 条。若拿行数去比线，6 张 ×20＝120 条只会被读成 6，
-    永远提示不到人——正好在真出事的那天失灵。
+    一张板 `total=3` 就是 3 条。统计只保留真实任务数、板上条数和状态分布，
+    不再返回软线、超线或提示文案。
     """
-    from app.config import settings
     _run(_bootstrap())
 
     async def _scenario():
@@ -3615,40 +3705,38 @@ def test_dispatch_today_counts_uses_board_rows_not_row_count():
         await client.post("/api/assets/summaries/review",
                           json={"summary_ids": [sid], "action": "approve"}, headers=ho)
 
-        old_cap = settings.ASSET_BOARD_DAILY_SOFT_CAP
-        settings.ASSET_BOARD_DAILY_SOFT_CAP = 2
-        try:
-            with patch("app.api.assets._call_autoclip", _fake_autoclip()):
-                made = await client.post(
-                    "/api/assets/produce",
-                    json={"summary_ids": [sid], "n": 1, "board_total": 3,
-                          "hook_codes": ["7C0B1"]}, headers=ho)
-            assert made.status_code == 200, made.text
-            assert made.json()["created"] == 1
-            row = (await client.get(
-                f"/api/assets/productions?asset_id={asset_id}", headers=ho
-            )).json()["items"][0]
-            pid = row["id"]
-            assert row["board_total"] == 3, "板上 total＝同一条出 3 版 → 号池吃 3 条"
+        with patch("app.api.assets._call_autoclip", _fake_autoclip()):
+            made = await client.post(
+                "/api/assets/produce",
+                json={"summary_ids": [sid], "n": 1, "board_total": 3,
+                      "hook_codes": ["7C0B1"]}, headers=ho)
+        assert made.status_code == 200, made.text
+        assert made.json()["created"] == 1
+        row = (await client.get(
+            f"/api/assets/productions?asset_id={asset_id}", headers=ho
+        )).json()["items"][0]
+        pid = row["id"]
+        assert row["board_total"] == 3, "板上 total＝同一条出 3 版 → 号池吃 3 条"
 
-            # 没投上板：号池当日 0 条（未投的单不吃额度，不许算进当日事实）
-            t0 = made.json()["dispatch"]["today"]
-            assert t0["tasks"] == 0 and t0["board_rows"] == 0 and t0["over_cap"] == 0
+        # 没投上板：当日任务数/板上条数都是 0，且不带软线字段。
+        t0 = made.json()["dispatch"]["today"]
+        assert t0["tasks"] == 0 and t0["board_rows"] == 0
+        assert not {"soft_cap", "over_cap", "note"} & t0.keys(), t0
 
-            st = await client.post("/api/assets/productions/status",
-                                   json={"ids": [pid], "status": "queued"}, headers=ho)
-            assert st.status_code == 200, st.text
-            t1 = st.json()["dispatch"]["today"]
-            assert t1["tasks"] == 1, "行数＝1 张板"
-            assert t1["board_rows"] == 3, "号池吃掉的是 Σ total＝3 条"
-            assert t1["soft_cap"] == 2 and t1["over_cap"] == 1, "超线按条数算：3-2＝1"
-            assert "已超号池实测" in t1["note"]
+        st = await client.post("/api/assets/productions/status",
+                               json={"ids": [pid], "status": "queued"}, headers=ho)
+        assert st.status_code == 200, st.text
+        t1 = st.json()["dispatch"]["today"]
+        assert t1["tasks"] == 1, "行数＝1 张板"
+        assert t1["board_rows"] == 3, "号池吃掉的是 Σ total＝3 条"
+        assert t1["by_status"] == {"queued": 1}, "状态统计仍保留"
+        assert not {"soft_cap", "over_cap", "note"} & t1.keys(), t1
 
-            # 列表口同一套数（不跟 status= 筛选走）
-            lst = await client.get("/api/assets/productions?status=queued", headers=ho)
-            assert lst.json()["dispatch"]["today"]["over_cap"] == 1
-        finally:
-            settings.ASSET_BOARD_DAILY_SOFT_CAP = old_cap
+        # 列表口同一套数（不跟 status= 筛选走），也不再带软线字段。
+        lst = await client.get("/api/assets/productions?status=queued", headers=ho)
+        today = lst.json()["dispatch"]["today"]
+        assert today["tasks"] == 1 and today["board_rows"] == 3
+        assert not {"soft_cap", "over_cap", "note"} & today.keys(), today
         await client.aclose()
 
     _run(_scenario())
@@ -6681,14 +6769,11 @@ async def _order_ready_production(client, h, *, url=None, n=1, board_total=1,
 def _dispatch(client, headers, ids, **extra):
     """投板口的统一调用形状（默认同步档，用例里按需改 async_mode）。
 
-    `cross_person_confirm: True`：用例的生产单全部挂在素材专员的批次下、
-    操作者是 operator/admin——11-06 拍板②起跨人扣费要确认，用例统一按
-    「已知会」带入（跨人闸门本身由专项用例钉）。
+    免费投板不再有跨人确认；`confirm=true` 仍保留，表示这一批确实由人发起。
     """
     return client.post(
         "/api/assets/productions/dispatch",
-        json={"ids": [str(i) for i in ids], "confirm": True, "async_mode": False,
-              "cross_person_confirm": True, **extra},
+        json={"ids": [str(i) for i in ids], "confirm": True, "async_mode": False, **extra},
         headers=headers,
     )
 
@@ -6778,8 +6863,9 @@ def test_dispatch_creates_tasks_and_collects_outputs_end_to_end():
         assert len(audit.after["created"]) == 2
         assert body["dispatch"]["dispatched"] == 2
         assert body["dispatch"]["today"]["board_rows"] == 2, body["dispatch"]["today"]
-        assert body["capacity"]["planned"] == 2 and body["capacity"]["over_cap"] == 0
-        assert "解压线" in body["capacity"]["note"], "余量偏乐观这句要给一线看到，不能只写在注释里"
+        assert not {"capacity_hint", "board_capacity", "capacity"} & body.keys(), body
+        assert not {"soft_cap", "over_cap", "note"} & body["dispatch"]["today"].keys(), \
+            body["dispatch"]["today"]
 
         # ⑦ 批 K：这次真落库的两条产物**自动排了首帧任务**（素材墙的缩略图从这来）。
         # 排程必须 fail-soft（帧没排上不连累回收），所以这里只断"排了、点名排的是产物"。
@@ -6883,7 +6969,7 @@ def test_dispatch_needs_confirm_and_only_review_roles():
     """「逐批人工确认」是接口层的闸门，不是前端的按钮：不带 confirm=true 一律 400。
 
     顺带钉三条同族的纪律：素材专员（material）没资格投、点名点不到就整批不投、
-    一次点太多直接 400 让人分批（号池是单日上限，一起排队只会一起等）。
+    一次点太多直接 400 让人分批（限制的是单次后台任务规模，不是每日号池额度）。
     """
     _run(_bootstrap())
 
@@ -7152,7 +7238,7 @@ def test_dispatch_board_refusal_stays_order_ready_and_vanished_row_is_uncertain(
         assert r2.status_code == 200, r2.text
         b2 = r2.json()
         assert b2["dispatched"] == 0 and len(b2["uncertain"]) == 1, b2
-        assert "请立刻到板面核对" in b2["uncertain"][0]["error"] and "烧两遍" in b2["uncertain"][0]["error"]
+        assert "请立刻到板面核对" in b2["uncertain"][0]["error"] and "重复建任务" in b2["uncertain"][0]["error"]
         assert b2["errors"] == [], '未知不是"板子拒了"，两句话不能混'
         row2 = await _row_of(AssetProduction, vanished["id"])
         assert row2.status == PR_ORDER_READY and row2.board_tid is None, "认不回来的单不钉 tid"
@@ -7278,6 +7364,49 @@ def test_dispatch_restarts_a_failed_task_within_the_retry_budget():
     _run(_scenario())
 
 
+def test_dispatch_keeps_polling_after_an_auto_restart_from_running():
+    """跑过几轮 running 才 fail 的单：重启后**必须继续跟踪**，不许把自己写回的 queued 当人工接管。
+
+    11-27 现网事故形状（1116钩子-2）：首投先跑了几轮 waiting（库里被写成 running），
+    之后板面 fail → 自动重启落 queued。下一轮「开工重读」拿 summary 里的旧快照（running）
+    跟库里（queued）比，判成"人工改过状态"→ 整行让位、不再跟踪。结果板子 09:22 就出了
+    succ，单子却在 queued 挂了一夜，任务台账还写着"轮询已结束"。
+
+    判据：重启后照常等到 succ 并落库；note 里不许出现"人工已把状态改成"；attempts=2。
+    """
+    _run(_bootstrap())
+
+    async def _scenario():
+        client, h = await _client_and_headers()
+        ho = h["operator"]
+        asset_id, _sid, listed = await _order_ready_production(client, h, n=1, hook_codes=["7C0FA"])
+
+        # 建任务那一步自己会先回读一次（投前/投后差集），所以首投这一行的 `_reads`
+        # 进轮询时已经是 1：`<=2` 才算第一轮的 waiting，第 3 次才是 fail。
+        fb = _FakeBoard(status_fn=lambda created_index, read_round: (
+            "waiting" if created_index == 1 and read_round <= 2
+            else "fail" if created_index == 1 else "succ"))
+        with _board_off(fb, retry_max=2):
+            resp = await _dispatch(client, ho, [listed[0]["id"]])
+        assert resp.status_code == 200, resp.text
+        body = resp.json()
+        assert len(fb.creates) == 2, f"首投 fail 后只该重启一次：{len(fb.creates)}"
+
+        r = list(body["results"].values())[0]
+        assert body["succeeded"] == 1 and r["status"] == PR_SUCCESS, r
+        assert r["restarted"] is True and r["retries"] == 1, r
+        assert "人工已把状态改成" not in str(r.get("note") or ""), (
+            "重启是自己的写回，不是人工接管——判成接管就会把这条单丢下不管")
+
+        row = await _row_of(AssetProduction, listed[0]["id"])
+        assert row.status == PR_SUCCESS and row.board_tid == "T000002", (row.status, row.board_tid)
+        assert row.attempts == 2
+        assert await _count(AssetOutput) == 1
+        await client.aclose()
+
+    _run(_scenario())
+
+
 def test_dispatch_partial_version_failure_converges_with_a_named_gap():
     """一张单多版里只有部分版 fail：**不整批重启**，收掉成功版并点名缺几版。
 
@@ -7341,55 +7470,39 @@ def test_dispatch_partial_version_failure_converges_with_a_named_gap():
     _run(_scenario())
 
 
-def test_dispatch_over_capacity_is_a_hint_and_never_a_block():
-    """号池**不做限制**（11-09 深夜用户口径「那个号池不要做限制了。现在耗池，先不用做限制」）。
-
-    这条钉子钉两层，缺一不可：
-    ① 默认旋钮 `ASSET_BOARD_DAILY_SOFT_CAP=0` → 一天叠到 260 条（>240）照放、
-       连软提示都不给（`advisory is None`、`over_cap==0`），界面只报真实条数；
-    ② 把旋钮填回 120 → 提示原样回来（"先不用做限制"不是"把代码删了"，
-       哪天号池又紧张了，改一行 env 就能恢复）。
-    同时钉批量数学——260 条额度是 13 张单 × total 20，`today.board_rows` 按**板上条数**算，
-    按行数算会少看 20 倍。
-    """
+def test_dispatch_has_no_quota_limit_or_capacity_hint():
+    """免费投板不设额度/软线：13 张单 × total 20 可执行，预检报 260 条且不带容量提示。"""
     _run(_bootstrap())
 
     async def _scenario():
         client, h = await _client_and_headers()
         ho = h["operator"]
-        asset_id, _sid, listed = await _order_ready_production(
+        _asset_id, _sid, listed = await _order_ready_production(
             client, h, n=13, board_total=20)
         assert len(listed) == 13
         ids = [p["id"] for p in listed]
 
-        # 11-09 批 O 的新默认：0＝连提示都不给（改默认要连着这里一起改，别留个假旋钮）
-        assert settings.ASSET_BOARD_DAILY_SOFT_CAP == 0, "号池不做限制＝默认软提示线归零"
-
-        # 一直 waiting：既不下载也不会被判失败，只测"闸门不拦"这一件事
+        # 一直 waiting：只验证建任务可执行，不下载 260 条成片；到期仍留在 queued，不判失败。
         fb = _FakeBoard(status_fn=lambda created_index, read_round: "waiting")
         with _board_off(fb):
-            resp = await _dispatch(client, ho, ids)
-        assert resp.status_code == 200, "产能不限：软闸门不许拒绝"
-        body = resp.json()
+            resp = await _dispatch(client, ho, ids, async_mode=True)
+            assert resp.status_code == 200, resp.text
+            body = resp.json()
+            precheck = body["precheck"]
+            assert precheck["will_create"] == 13 and precheck["will_recover"] == 0
+            assert precheck["planned_board_rows"] == 260, precheck
+            assert not {"capacity_hint", "board_capacity", "capacity"} & body.keys(), body
+            assert not {"capacity_hint", "board_capacity", "capacity"} & precheck.keys(), precheck
+            job = await _wait_job(client, ho, body["job_id"])
+        assert job["status"] == "succeeded", job
         assert len(fb.creates) == 13 and all(p["total"] == 20 for p in fb.creates)
-        cap = body["capacity"]
-        assert cap["planned"] == 260 and cap["soft_cap"] == settings.ASSET_BOARD_DAILY_SOFT_CAP
-        assert cap["total_today"] >= 260, cap
-        assert cap["over_cap"] == 0, "软提示线归零后不许还算出超出量"
-        assert cap["advisory"] is None, "不做限制＝连『号池余量』那句话都不该弹"
-        assert "解压线" in cap["note"] and "共用池" in cap["note"], "只报数那句仍要说清口径"
-        assert body["dispatch"]["today"]["board_rows"] == 260, body["dispatch"]["today"]
-        assert body["dispatch"]["dispatched"] == 13, "台账 13 行 ≠ 号池 260 条"
-        assert body["failed"] == 0
 
-        # 旋钮填回 120：提示层原样复活（恢复只改配置，不用改代码）
-        old_cap = settings.ASSET_BOARD_DAILY_SOFT_CAP
-        settings.ASSET_BOARD_DAILY_SOFT_CAP = 120
-        try:
-            hint = svc.board_capacity_hint(260, 0, int(settings.ASSET_BOARD_DAILY_SOFT_CAP))
-            assert hint["over_cap"] == 140 and hint["advisory"] and "分日" in hint["advisory"]
-        finally:
-            settings.ASSET_BOARD_DAILY_SOFT_CAP = old_cap
+        listed_after = await client.get("/api/assets/productions", headers=ho)
+        assert listed_after.status_code == 200, listed_after.text
+        today = listed_after.json()["dispatch"]["today"]
+        assert today["tasks"] == 13 and today["board_rows"] == 260, today
+        assert today["by_status"] == {"running": 13}, today
+        assert not {"soft_cap", "over_cap", "note"} & today.keys(), today
         await client.aclose()
 
     _run(_scenario())
@@ -7512,15 +7625,11 @@ def test_dispatch_overnight_reclaim_needs_both_days():
     _run(_scenario())
 
 
-def test_dispatch_job_twin_names_the_pool_not_the_model():
-    """同一张单已经在后台投着 → 第二次提交当场 409，而且代价要说成**号池额度**。
+def test_dispatch_duplicate_job_returns_409_without_quota_wording():
+    """同一批投板任务已在后台跑 → 第二次提交当场 409，且不提额度。
 
-    批 H 给 `asset_jobs` 加了第四种 kind，防重复判据（`_assert_no_running_twin`）跟着
-    多一个口径：出文案/投产重复提交烧的是模型费用，投板重复提交烧的是**当天号池额度**
-    （1023 那次叠两份量 → 115/120 成批 fail）。沿用那句"重复扣模型费用"会让一线以为
-    多点一下只多花几厘钱——它真实的代价是几十条额度白烧，还挤掉同日解压线的量。
-    所以这条钉子判两件事：① 409 照样拦得住（台账自己判，不靠前端禁用按钮）；
-    ② 措辞按 kind 走，投板那条**不许**出现"模型费用"。
+    防重复判据仍由台账完成：409 必须发生在出网/建任务之前，也不留下第二份活。
+    免费投板没有号池额度话术，重复提示只说明这批任务已经在运行。
     """
     _run(_bootstrap())
 
@@ -7539,13 +7648,12 @@ def test_dispatch_job_twin_names_the_pool_not_the_model():
         with _board_off(fb):
             dup = await client.post(
                 "/api/assets/productions/dispatch",
-                json={"ids": [pid], "confirm": True, "async_mode": True,
-                      "cross_person_confirm": True}, headers=ho,
+                json={"ids": [pid], "confirm": True, "async_mode": True}, headers=ho,
             )
         assert dup.status_code == 409, dup.text
         detail = dup.json()["detail"]
-        assert "正在后台跑" in detail and "重复占当天号池额度" in detail, detail
-        assert "模型费用" not in detail, "投板不扣模型费用；串了口径会把重复投板的代价说小一个数量级"
+        assert "同一批投板任务已在运行" in detail, detail
+        assert "额度" not in detail, "免费投板不再提号池额度"
         assert fb.creates == [] and fb.reads == [], "409 发生在出网之前，一张都没投、一次都没读"
         async with dbmod.async_session_factory() as s:
             n1 = len((await s.execute(select(AssetJob))).scalars().all())
@@ -8217,8 +8325,7 @@ def test_strict_audit_rejects_force_and_waive_when_audit_write_fails():
             with _board_off(fb2):
                 plain = await client.post(
                     "/api/assets/productions/dispatch",
-                    json={"ids": [listed[0]["id"]], "confirm": True, "async_mode": False,
-                          "cross_person_confirm": True},
+                    json={"ids": [listed[0]["id"]], "confirm": True, "async_mode": False},
                     headers=ho)
         assert plain.status_code == 200, plain.text
         assert plain.json()["dispatched"] == 1 and len(fb2.creates) == 1
@@ -8228,25 +8335,14 @@ def test_strict_audit_rejects_force_and_waive_when_audit_write_fails():
     _run(_scenario())
 
 
-def test_cross_person_charge_actions_need_confirm_and_are_annotated():
-    """11-06 拍板②：跨人批次的扣费动作先 400 白话点名「替他人批次花钱」，
-    带确认重发后放行，审计里永久记「发起人≠批次主人」。
-
-    钉四件事：
-    1. operator 对素材专员导入的批次发起反推：不带 cross_person_confirm → 400，
-       白话里念出批次导入人（素材专员）；
-    2. 带上确认 → 放行，且 asset.analyze_batch 审计 after 里有 cross_person 清单；
-    3. 自己批次的动作（material 对自己的批次）完全不受影响——不弹确认、
-       审计里 cross_person 为 None；
-    4. 下载（download）同样吃这道闸：跨人 400、确认后放行且审计留痕。
-    """
+def test_cross_person_charge_actions_do_not_ask_confirmation_and_are_annotated():
+    """跨人批次直接执行；成本确认/余额闸保留，审计仍记录操作人与批次来源。"""
     _run(_bootstrap())
 
     async def _scenario():
         client, h = await _client_and_headers()
         hm, ho = h["material"], h["operator"]
 
-        # 素材专员导入一条链接（批次主人＝素材专员），清掉伪 success 走真实提交分支
         asset_id, _ = await _make_ready_asset(client, hm)
         async with dbmod.async_session_factory() as s:
             a = await s.get(AssetItem, uuid.UUID(asset_id))
@@ -8256,19 +8352,10 @@ def test_cross_person_charge_actions_need_confirm_and_are_annotated():
 
         with patch("app.api.assets._query_zhiling_balance_detail", _fake_balance(100.0)), \
              patch("app.api.assets.create_prompt_task", AsyncMock(return_value=_fake_prompt_task())) as cpt:
-            blocked = await client.post(
+            analyzed = await client.post(
                 "/api/assets/analyze/batch",
                 json={"asset_ids": [asset_id], "max_duration": 180}, headers=ho)
-            assert blocked.status_code == 400, blocked.text
-            assert "替他人批次花钱" in blocked.json()["detail"]
-            assert "素材专员" in blocked.json()["detail"], "白话必须念出批次导入人，只给批次号让人猜是不行的"
-            assert cpt.await_count == 0, "确认之前一次模型提交都不发"
-
-            ok = await client.post(
-                "/api/assets/analyze/batch",
-                json={"asset_ids": [asset_id], "max_duration": 180, "cross_person_confirm": True},
-                headers=ho)
-        assert ok.status_code == 200, ok.text
+        assert analyzed.status_code == 200, analyzed.text
         assert cpt.await_count == 1
         logs = await _rows(AuditLog, AuditLog.action == "asset.analyze_batch")
         cross = logs[-1].after["cross_person"]
@@ -8277,30 +8364,61 @@ def test_cross_person_charge_actions_need_confirm_and_are_annotated():
         assert cross[0]["operator"] == OPERATOR_USER
         assert cross[0]["batch_id"] == str(batch_id)
 
-        # 自己批次不受影响：material 对自己的批次再反推（重置阶段态），无确认也无 400
-        asset_id3, _ = await _make_ready_asset(client, hm, url="https://example.com/v/cross-own.mp4")
+        summary_id, _ = await _make_ready_asset(
+            client, hm, url="https://example.com/v/cross-summary.mp4")
+        with patch("app.api.assets._call_autoclip", _fake_autoclip()):
+            generated = await client.post(
+                "/api/assets/summaries/generate", json={"asset_ids": [summary_id]}, headers=ho)
+        assert generated.status_code == 200, generated.text
+        assert generated.json()["results"][0]["created"] > 0
+        summary_logs = await _rows(AuditLog, AuditLog.action == "asset.summary_generate")
+        assert summary_logs[-1].after["cross_person"][0]["batch_owner"] == "素材专员"
+
+        imported = await _import(
+            client, hm, ["https://www.douyin.com/video/7499000000000000091/"])
+        assert imported.status_code == 201, imported.text
+        resolve_id = imported.json()["items"][0]["id"]
+        parsed = SimpleNamespace(channel="zhiling", play_url="https://cdn.example/v.mp4",
+                                 duration=12.5, title="跨人解析")
+        with patch("app.api.assets.dispatch_parse", AsyncMock(return_value=parsed)) as dp, \
+             patch("app.api.assets._query_zhiling_balance_detail", _fake_balance(100.0)):
+            resolved = await client.post(
+                "/api/assets/resolve", json={"asset_ids": [resolve_id], "confirmed": True}, headers=ho)
+        assert resolved.status_code == 200, resolved.text
+        assert resolved.json()["results"][0]["ok"] is True
+        dp.assert_awaited_once()
+        resolve_logs = await _rows(AuditLog, AuditLog.action == "asset.resolve")
+        assert resolve_logs[-1].after["cross_person"][0]["operator"] == OPERATOR_USER
+
+        download_id, _ = await _make_ready_asset(
+            client, hm, url="https://www.douyin.com/video/7499000000000000092/")
+        parsed = SimpleNamespace(channel="paid-http", play_url="https://cdn.example/v.mp4",
+                                 duration=None, title="跨人下载", meta={})
+        with patch("app.api.assets.dispatch_parse", AsyncMock(return_value=parsed)) as dp, \
+             patch("app.api.assets.get_downloader", lambda: _FakePullDownloader()), \
+             patch("app.api.assets.upload_file_from_path", AsyncMock(return_value=True)), \
+             patch("app.api.assets._probe_duration", AsyncMock(return_value=8.42)):
+            downloaded = await client.post(
+                "/api/assets/download", json={"asset_ids": [download_id]}, headers=ho)
+        assert downloaded.status_code == 200, downloaded.text
+        assert downloaded.json()["downloaded"] == 1
+        dp.assert_awaited_once()
+        download_logs = await _rows(AuditLog, AuditLog.action == "asset.download")
+        assert download_logs[-1].after["cross_person"][0]["batch_owner"] == "素材专员"
+
+        own_id, _ = await _make_ready_asset(
+            client, hm, url="https://example.com/v/cross-own.mp4")
         async with dbmod.async_session_factory() as s:
-            a3 = await s.get(AssetItem, uuid.UUID(asset_id3))
-            a3.prompt_task_id, a3.stage_prompt, a3.status = None, "pending", "waiting_prompt"
+            own_asset = await s.get(AssetItem, uuid.UUID(own_id))
+            own_asset.prompt_task_id, own_asset.stage_prompt, own_asset.status = None, "pending", "waiting_prompt"
             await s.commit()
         with patch("app.api.assets._query_zhiling_balance_detail", _fake_balance(100.0)), \
              patch("app.api.assets.create_prompt_task", AsyncMock(return_value=_fake_prompt_task())):
             own = await client.post(
-                "/api/assets/analyze/batch",
-                json={"asset_ids": [asset_id3], "max_duration": 180}, headers=hm)
+                "/api/assets/analyze/batch", json={"asset_ids": [own_id], "max_duration": 180}, headers=hm)
         assert own.status_code == 200, own.text
         own_logs = await _rows(AuditLog, AuditLog.action == "asset.analyze_batch")
         assert own_logs[-1].after["cross_person"] is None
-
-        # 下载同样吃这道闸（解析落到付费渠道按 0.01 记账）
-        asset_id2, _ = await _make_ready_asset(client, hm, url="https://example.com/v/cross-dl.mp4")
-        with patch("app.api.assets.dispatch_parse", AsyncMock(side_effect=AssertionError("不该发起解析"))), \
-             patch("app.api.assets.get_downloader") as gd:
-            dl_blocked = await client.post(
-                "/api/assets/download", json={"asset_ids": [asset_id2]}, headers=ho)
-            assert dl_blocked.status_code == 400, dl_blocked.text
-            assert "替他人批次花钱" in dl_blocked.json()["detail"]
-            gd.assert_not_called(), "确认之前连下载器都不该碰"
         await client.aclose()
 
     _run(_scenario())
@@ -9074,7 +9192,7 @@ def test_dispatch_card_override_pins_rows_and_rejects_dirty_ids():
         with _board_off(fb_dirty):
             bad = await _dispatch(client, ho, [ids[0]], card_asset_ids=[str(uuid.uuid4())])
         assert bad.status_code == 400 and "卡" in bad.json()["detail"], bad.text
-        assert len(fb_dirty.creates) == 0, "脏卡必须在建任务之前拦下，一个号池额度都不许烧"
+        assert len(fb_dirty.creates) == 0, "脏卡必须在建任务之前拦下，一张任务都不许投"
 
         fb = _FakeBoard()
         with _board_off(fb):
@@ -9259,6 +9377,13 @@ def test_output_groups_aggregate_by_asset_and_batch():
         assert row0["status"] == PR_RUNNING and row0["hook_code"] == "7C0G1"
         assert row0["asset_code"], "占位卡要认得出是哪条素材"
         assert row0["board_total"] == 1 and row0["attempts"] == 0
+        assert row0["owner_id"] and row0["owner_name"], "占位卡要带出实际投产人，供素材专员判断能否删单"
+        assert row0["owner_name"] == "管理员"
+        productions = (await client.get(
+            f"/api/assets/productions?asset_id={a1}", headers=hadm
+        )).json()["items"]
+        assert all(item["board_date"] and item["board_date"].endswith("+08:00") for item in productions), \
+            f"任务板时间是北京墙钟，不能标成 UTC：{productions}"
         assert (row0["minutes_since_dispatch"] or 0) >= 0
         assert isinstance(body["slow_after_minutes"], int) and body["slow_after_minutes"] > 0, \
             "慢的判断基准要跟轮询窗口同源，别前端硬编一个数"
@@ -9287,6 +9412,35 @@ def test_output_groups_aggregate_by_asset_and_batch():
             t.is_trial = False
             await s.commit()
 
+        # 投板协程尚未认领 tid 的 order_ready 默认不摆卡；成片墙显式要即时面板时才纳入。
+        async with dbmod.async_session_factory() as s:
+            making = await s.get(AssetProduction, p_a1.id)
+            making.status, making.board_tid = PR_ORDER_READY, None
+            await s.commit()
+        default_body = (await client.get("/api/assets/outputs/inflight", headers=hadm)).json()
+        assert default_body["inflight_total"] == 0, default_body
+        creating_body = (await client.get(
+            "/api/assets/outputs/inflight", params={"include_creating": "true"}, headers=hadm
+        )).json()
+        creating = [i for i in creating_body["items"] if i["production_id"] == str(p_a1.id)]
+        assert len(creating) == 1 and creating[0]["status"] == PR_ORDER_READY, creating_body
+        assert creating[0]["owner_id"] and creating[0]["owner_name"] == "管理员"
+        material_user = (await _rows(User, User.username == MATERIAL_USER))[0]
+        async with dbmod.async_session_factory() as s:
+            making = await s.get(AssetProduction, p_a1.id)
+            making.created_by = material_user.id
+            await s.commit()
+        own_creating_cancel = await client.post(
+            f"/api/assets/productions/{p_a1.id}/cancel", headers=hm
+        )
+        assert own_creating_cancel.status_code == 200, own_creating_cancel.text
+        assert own_creating_cancel.json()["status"] == PR_CANCELLED
+        async with dbmod.async_session_factory() as s:
+            making = await s.get(AssetProduction, p_a1.id)
+            making.status, making.board_tid = PR_RUNNING, "T-G1"
+            making.created_by = p_a1.created_by
+            await s.commit()
+
         # ⑥b 失败也要摆（用户选的正是「灰卡＋把失败/超时也标出来」）：p_a2 改判失败，
         #     卡上必须带得成因（`error` 原文）与「多久前失败」；超出回看窗口的老失败
         #     **只报数不摆卡**——失败行永久累积，墙顶放一条越滚越长的红列两周后没人看。
@@ -9311,6 +9465,13 @@ def test_output_groups_aggregate_by_asset_and_batch():
         body = (await client.get("/api/assets/outputs/inflight", headers=hm)).json()
         assert body["failed_total"] == 1 and body["failed_older"] == 1, body
         assert not [i for i in body["items"] if i["bucket"] == "failed"], "窗口外不摆卡"
+        expanded = (await client.get(
+            "/api/assets/outputs/inflight", params={"include_older_failed": "true"}, headers=hadm
+        )).json()
+        old_failed = [i for i in expanded["items"] if i["bucket"] == "failed"]
+        assert expanded["failed_total"] == 1 and expanded["failed_older"] == 0, expanded
+        assert [i["production_id"] for i in old_failed] == [str(p_a2.id)], \
+            "展开后老失败单必须真正给卡，让一线能删，而不是只把计数藏起来"
 
         # ⑦ 批 V 顺手修的一处**静默错键**：片层灰字「投：某人」以前恒为 null——
         #    代码拿 `o.production_id` 去查「用户 id → 显示名」的映射（两个不同实体的 id），
@@ -9329,11 +9490,12 @@ def test_output_groups_aggregate_by_asset_and_batch():
 def test_wall_delete_inflight_and_outputs():
     """批 Y（11-25 用户口径「成片墙没有删除功能，比如超时生成的豆包素材无法删掉」）。
 
-    钉六件事：①在途（queued/running）可人工删单→cancelled，成因带操作人与投出时长；
+    钉七件事：①在途（queued/running）可人工删单→cancelled，成因带操作人与投出时长；
     ②删掉的单必须从在途占位里消失——**老查询第二臂 `board_tid is not None` 会把作废单
-    继续摆回墙上**，这是本批唯一真正的回归点；③终态不可删（success/failed/order_ready→409）；
-    ④权限闸与投板同圈人（material→403）、动作进审计；⑤成片删除逐形回报（invalid/
-    not_found/files_failed），MinIO 尽力语义＝删不掉文件照删行并如实报；⑥墙列表跟掉。
+    继续摆回墙上**，这是本批唯一真正的回归点；③失败单也可删→cancelled，原失败成因保留，
+    红卡消失且当天号池消耗不变；④success 终态不可删（409）；
+    ⑤权限闸：material 可删本人单、删他人 403，operator/admin 可删他人；动作进审计；⑥成片删除逐形回报（invalid/
+    not_found/files_failed），MinIO 尽力语义＝删不掉文件照删行并如实报；⑦墙列表跟掉。
     """
     _run(_bootstrap())
 
@@ -9356,10 +9518,13 @@ def test_wall_delete_inflight_and_outputs():
         async with dbmod.async_session_factory() as s:
             row = await s.get(AssetProduction, p.id)
             row.status, row.board_tid, row.started_at = PR_QUEUED, "T-Y1", datetime.utcnow() - timedelta(minutes=80)
+            row.board_date = svc.board_timestamp(
+                tz_offset_hours=int(settings.ASSET_BOARD_TZ_OFFSET_HOURS or 0)
+            )
             await s.commit()
         assert (await client.get("/api/assets/outputs/inflight", headers=hadm)).json()["inflight_total"] == 1
 
-        # 权限闸＝投板同圈人；非法 id 400、不存在 404
+        # 权限：material 能删本人，不能删他人；非法 id 400、不存在 404
         assert (await client.post(f"/api/assets/productions/{p.id}/cancel", headers=hm)).status_code == 403
         assert (await client.post("/api/assets/productions/not-a-uuid/cancel", headers=hadm)).status_code == 400
         assert (await client.post(f"/api/assets/productions/{uuid.uuid4()}/cancel", headers=hadm)).status_code == 404
@@ -9379,6 +9544,107 @@ def test_wall_delete_inflight_and_outputs():
         # ④ 审计留痕
         audits = await _rows(AuditLog, AuditLog.action == "asset.production.cancel")
         assert [a.target_id for a in audits] == [str(p.id)]
+
+        # ③b 失败单也必须能从红卡删掉：failed→cancelled，原失败成因留在 error，
+        # 失败卡消失，但 started_at 已吃掉的号池不能因为「删单」被抹掉。
+        # 原错误刻意塞满 500 字：删单原因必须自己留位，不能被末尾截断吞掉。
+        async with dbmod.async_session_factory() as s:
+            row = await s.get(AssetProduction, p.id)
+            row.status, row.error = PR_FAILED, ("内容审核未通过：角色卡不符；" + "长" * 600)[:500]
+            row.completed_at = datetime.utcnow() - timedelta(minutes=20)
+            row.board_total = 20
+            await s.commit()
+        failed_inf = (await client.get("/api/assets/outputs/inflight", headers=hadm)).json()
+        assert failed_inf["failed_total"] == 1
+        before_disp = (await client.get(f"/api/assets/productions?asset_id={asset_id}", headers=hadm)).json()["dispatch"]
+        assert before_disp["today"]["dispatched"] == 1, before_disp
+        assert before_disp["today"]["board_rows"] == 20, before_disp
+        # SQLite 会静默忽略 FOR UPDATE，所以不能只靠「删单成功」证明并发闸门存在。
+        # 从 ORM 执行事件检查真实 Select 的锁参数；以后有人去掉行锁，这条用例必须红。
+        from sqlalchemy import event
+        from sqlalchemy.sql import Select
+        locked_selects = []
+        statements_seen = []
+
+        def capture_production_select(state):
+            statement = state.statement
+            statements_seen.append(type(statement).__name__)
+            if isinstance(statement, Select) and AssetProduction.__tablename__ in str(statement):
+                locked_selects.append(getattr(statement, "_for_update_arg", None))
+
+        session_class = dbmod.async_session_factory.class_.sync_session_class
+        event.listen(session_class, "do_orm_execute", capture_production_select)
+        try:
+            fc = await client.post(f"/api/assets/productions/{p.id}/cancel", headers=hadm)
+        finally:
+            event.remove(session_class, "do_orm_execute", capture_production_select)
+        assert fc.status_code == 200, fc.text
+        assert any(arg is not None for arg in locked_selects), \
+            f"删单读取生产单必须加行锁，不能与回收改判 success 竞态覆盖：{statements_seen}"
+        fcb = fc.json()
+        assert fcb["status"] == PR_CANCELLED and fcb["error"].startswith("内容审核未通过：角色卡不符")
+        assert "人工删单" in fcb["error"] and ADMIN_USER in fcb["error"], fcb
+        assert len(fcb["error"]) <= 500, "超长原错误不能把删单操作人截掉"
+        failed_after = (await client.get("/api/assets/outputs/inflight", headers=hadm)).json()
+        assert failed_after["failed_total"] == 0 and str(p.id) not in {i["production_id"] for i in failed_after["items"]}
+
+        # operator 删的是 admin 投出的他人单；素材专员也应能删自己投出的失败单。
+        material_user = (await _rows(User, User.username == MATERIAL_USER))[0]
+        async with dbmod.async_session_factory() as s:
+            row = await s.get(AssetProduction, p.id)
+            row.status, row.created_by = PR_FAILED, material_user.id
+            await s.commit()
+        own_cancel = await client.post(f"/api/assets/productions/{p.id}/cancel", headers=hm)
+        assert own_cancel.status_code == 200, own_cancel.text
+        assert own_cancel.json()["status"] == PR_CANCELLED
+        assert MATERIAL_USER in own_cancel.json()["error"]
+        assert (await _row_of(AssetProduction, p.id)).status == PR_CANCELLED
+
+        after_disp = (await client.get(f"/api/assets/productions?asset_id={asset_id}", headers=hadm)).json()["dispatch"]
+        assert after_disp["today"]["dispatched"] == before_disp["today"]["dispatched"], \
+            f"人工删失败单不能把已消耗号池抹掉：{before_disp} -> {after_disp}"
+        assert after_disp["today"]["tasks"] == before_disp["today"]["tasks"], after_disp
+        assert after_disp["today"]["board_rows"] == before_disp["today"]["board_rows"], \
+            "删单不能把已吃的 20 条板面额度改成 0"
+        assert after_disp["voided_after_dispatch"] == 1, after_disp
+        audits = await _rows(AuditLog, AuditLog.action == "asset.production.cancel")
+        assert len(audits) == 3 and any(
+            ((a.before or {}).get("error") or "").startswith("内容审核未通过：角色卡不符")
+            and len((a.before or {}).get("error") or "") == 500
+            for a in audits
+        ), "审计 before 要保留 500 字原错误全文"
+
+        exported = await client.get(
+            "/api/assets/productions/export", params={"ids": str(p.id), "format": "txt"}, headers=hadm)
+        assert exported.status_code == 200, exported.text
+        export_body = exported.json()
+        assert export_body["items"][0]["status"] == PR_CANCELLED
+        assert export_body["items"][0]["exportable"] is False
+        assert export_body["items"][0]["prompt_text"] is None
+        assert not export_body.get("export_text"), "作废单不得从 txt 口继续交付"
+        fb = _FakeBoard()
+        with _board_off(fb):
+            blocked_dispatch = await _dispatch(client, hadm, [p.id], recover_only=True)
+        assert blocked_dispatch.status_code == 400, blocked_dispatch.text
+        assert "没有可回收的单" in blocked_dispatch.json()["detail"]
+        assert fb.creates == [] and fb.reads == [], "作废单既不新建板任务，也不进回收轮询"
+
+        # 作废后人工回写也不能把卡片复活；正常顺序下应被 cancelled 闸门挡住。
+        revive = await client.post(
+            "/api/assets/productions/status",
+            json={"ids": [str(p.id)], "status": "success"}, headers=hadm,
+        )
+        assert revive.status_code == 200 and revive.json()["updated"] == 0
+        assert "取消" in revive.json()["blocked"][0]["reason"]
+        assert (await _row_of(AssetProduction, p.id)).status == PR_CANCELLED
+
+        # ④ 已出成片的终态仍不可从这里删，必须走产物删除口。
+        async with dbmod.async_session_factory() as s:
+            row = await s.get(AssetProduction, p.id)
+            row.status = PR_SUCCESS
+            await s.commit()
+        success_block = await client.post(f"/api/assets/productions/{p.id}/cancel", headers=hadm)
+        assert success_block.status_code == 409 and "成片走产物删除口" in success_block.text
 
         # ⑤ 成片删除：三行，第 2 行模拟 MinIO 抖动（删不掉文件也照删行，如实回报）
         oids = []
@@ -9421,7 +9687,8 @@ def test_wall_delete_inflight_and_outputs():
                                      json={"ids": [str(uuid.uuid4()) for _ in range(201)]})
         assert too_many.status_code == 400
         assert (await client.post("/api/assets/outputs/delete", headers=hm, json={"ids": [gone_id]})).status_code == 403
-        d2 = await client.post("/api/assets/outputs/delete", headers=ho, json={"ids": [gone_id]})
+        with patch("app.api.assets.misc.delete_file", _fake_delete):
+            d2 = await client.post("/api/assets/outputs/delete", headers=ho, json={"ids": [gone_id]})
         assert d2.status_code == 200 and d2.json()["deleted"] == 1
         d_audits = await _rows(AuditLog, AuditLog.action == "asset.outputs.delete")
         assert len(d_audits) == 2
@@ -9471,15 +9738,14 @@ def test_summary_generate_sets_condensed_title_as_asset_name():
 # ─────────────────────  A′ 按运营隔离（2026-11-07，评审团定稿方案）  ─────────────────────
 
 
-def test_isolation_owner_views_cross_produce_gate_and_public_outputs():
-    """A′ 按运营隔离（评审团两轮定稿）：过审即归属，owner 只进 GET 读口。
+def test_isolation_owner_views_public_produce_and_owner_scoped_outputs():
+    """A′ 按运营隔离：读口仍按过审人/投产人过滤，免费投产不再有跨人确认。
 
     钉六件事：
     ① 已过审区按过审人隔离（owner=me 不含别人的、也不含 reviewed_by NULL 的无主公共历史），
        pending 队列全量共享（挑文案是大家的事）；
-    ② 投别人过审的候选：不带 cross_person_confirm 400（点名过审人），带了 200 且
-       production.created_by 记实际投产人（谁投账算谁）、审计带 owner_cross；
-       reviewed_by NULL 的存量过审行＝无主公共，不拦（与钱闸「归属未知不预判」同口径）；
+    ② 投别人过审的候选无需确认即可投产，production.created_by 记实际投产人，
+       审计保留操作人、候选审核人；reviewed_by NULL 的存量过审行仍按公共候选处理；
     ③ 同态重报已过审候选不改归属（B 重按 A 过审过的「过」，reviewed_by 保持 A＋note）；
     ④ 成片 owner：owner=me 含自己的＋拼接公共产物（production_id NULL），不含别人的；
        groups 组层与片层同一套口径（IN 半连接不丢行）；
@@ -9547,18 +9813,23 @@ def test_isolation_owner_views_cross_produce_gate_and_public_outputs():
         assert me_a.json()["total"] == 4
         assert me_a.json()["items"][0]["reviewed_by_name"], "过审人灰字名随行返回"
 
-        # ② 投别人过审的候选：无确认 400（点名过审人），带确认 200 且归实际投产人
-        deny = await _produce(hb, s1)
-        assert deny.status_code == 400 and "替他人过审候选投产" in deny.json()["detail"], deny.text
-        assert "过审人 运营专员" in deny.json()["detail"], deny.text
-        ok = await _produce(hb, s1, cross_person_confirm=True)
+        # ② 投别人过审的候选：无需跨人确认即可投产，归实际投产人并保留审核人留痕。
+        ok = await _produce(hb, s1)
         assert ok.status_code == 200, ok.text
+        assert not {"capacity_hint", "board_capacity", "capacity"} & ok.json().keys(), ok.json()
         prodB = (await _rows(AssetProduction, AssetProduction.asset_id == uuid.UUID(a1)))[0]
         assert prodB.created_by == op_b.id, "谁投账算谁：created_by 记实际投产人"
-        # 审计带 owner_cross（候选过审人留痕）
+        summary1 = await _row_of(AssetSummary, s1)
+        assert summary1.reviewed_by is not None, "候选审核人不能被投产动作抹掉"
+        # 审计同时保留实际操作人与候选审核人。
         audits = await _rows(AuditLog, AuditLog.action == "asset.produce_order")
-        assert audits and any(a.after and "owner_cross" in (a.after or {}) for a in audits), \
-            "produce_order 审计要带 owner_cross（候选过审人留痕）"
+        audit = next(a for a in audits if a.after and any(
+            x.get("summary_id") == s1 for x in (a.after.get("owner_cross") or {}).get("summaries", [])
+        ))
+        assert audit.operator_id == op_b.id, "审计人记实际投产人"
+        crossed = audit.after["owner_cross"]["summaries"][0]
+        assert crossed["reviewed_by"] == str(summary1.reviewed_by)
+        assert crossed["reviewed_by_name"] == "运营专员", crossed
         # reviewed_by NULL 的存量过审行＝无主公共，不拦
         async with dbmod.async_session_factory() as s:
             row = await s.get(AssetSummary, uuid.UUID(s4))
@@ -9577,12 +9848,23 @@ def test_isolation_owner_views_cross_produce_gate_and_public_outputs():
         op_a_row = (await _rows(User, User.username == OPERATOR_USER))[0]
         assert s2row.reviewed_by == op_a_row.id, "同态重报绝不偷换 reviewed_by"
 
-        # ②b async_mode=true（前端唯一真实路径）首呼必须当场 400——闸若被 async 分支
-        #    短路，前端确认弹窗协议就断了（后台重放才 400＝一线只看到任务失败）
-        r = await client.post(
-            "/api/assets/produce",
-            json={"summary_ids": [s3], "n": 1, "async_mode": True}, headers=hb)
-        assert r.status_code == 400 and "替他人过审候选投产" in r.json()["detail"], r.text
+        # ②b async_mode=true（前端唯一真实路径）同样无需确认，受理即回任务号。
+        # 全程给模型替身，等后台任务收口后再清掉本用例的成片，避免污染下面的 owner 矩阵。
+        with patch("app.api.assets._call_autoclip", _fake_autoclip()):
+            r = await client.post(
+                "/api/assets/produce",
+                json={"summary_ids": [s3], "n": 1, "async_mode": True}, headers=hb)
+            assert r.status_code == 200, r.text
+            assert r.json()["queued"] is True and r.json()["job_id"], r.json()
+            assert not {"capacity_hint", "board_capacity", "capacity"} & r.json().keys(), r.json()
+            async_job = await _wait_job(client, hb, r.json()["job_id"])
+        assert async_job["status"] == "succeeded", async_job
+        from sqlalchemy import delete as sa_delete
+        async_prod = (await _rows(AssetProduction, AssetProduction.asset_id == uuid.UUID(a3)))[0]
+        async with dbmod.async_session_factory() as s:
+            await s.execute(sa_delete(AssetOutput).where(AssetOutput.production_id == async_prod.id))
+            await s.execute(sa_delete(AssetProduction).where(AssetProduction.id == async_prod.id))
+            await s.commit()
 
         # ④ 成片 owner：A 投自己的（无闸）＋直接插产物（A 的单、B 的单、拼接公共）
         own = await _produce(ho, s2)
@@ -11844,6 +12126,116 @@ async def _q_video_asset(client, hm, name):
     return resp.json()["items"][0]
 
 
+def test_dispatch_poll_discards_downloaded_output_when_cancelled_before_writeback():
+    """删单抢在轮询写库前：已下载但未落库的成片必须随 cancelled 一起作废。
+
+    精确时序：板面已 succ → _fetch_board_output 已下载并落桶 → 用户删单提交
+    cancelled → 轮询写回前 FOR UPDATE 看到取消态。修法前 _reown 只让状态，仍会把
+    内存里的 outputs 插进 asset_outputs，刷新成片墙就把已删任务复活了。
+    """
+    _run(_bootstrap())
+
+    async def _scenario():
+        client, h = await _client_and_headers()
+        hm, hadm = h["material"], h["admin"]
+        asset_id, _sid, listed = await _order_ready_production(client, h, hook_codes=["7C0E1"])
+        pid = listed[0]["id"]
+        material = await _q_video_asset(client, hm, "删单并发拼接段.mp4")
+        original_fetch = assets_api._fetch_board_output
+        cancel_status = []
+
+        async def _fetch_then_cancel(*args, **kwargs):
+            rec = await original_fetch(*args, **kwargs)
+            resp = await client.post(f"/api/assets/productions/{pid}/cancel", headers=hadm)
+            cancel_status.append(resp.status_code)
+            return rec
+
+        calls: List[dict] = []
+        fb = _FakeBoard()
+        with _board_off(fb), _q_concat_off(calls), \
+             patch("app.api.assets._fetch_board_output", side_effect=_fetch_then_cancel):
+            resp = await _dispatch(client, h["operator"], [pid], concat_asset_id=material["id"])
+        assert cancel_status == [200], cancel_status
+        assert resp.status_code == 200, resp.text
+        body = resp.json()
+
+        row = await _row_of(AssetProduction, pid)
+        assert row.status == PR_CANCELLED, row.status
+        assert "人工删单" in (row.error or "") and ADMIN_USER in (row.error or ""), row.error
+        assert await _rows(AssetOutput) == [], "cancelled 单的晚到产物不许落库"
+        assert calls == [], "产物没落库，自动拼接也不许被触发"
+        result = body["results"][pid]
+        assert result["status"] == PR_CANCELLED
+        assert "随作废丢弃" in (result.get("note") or ""), result
+        assert "新增产物" not in body["message"], body["message"]
+        wall = await client.get("/api/assets/outputs", params={"production_id": pid}, headers=hadm)
+        assert wall.status_code == 200 and wall.json()["items"] == [], wall.text
+        await client.aclose()
+
+    _run(_scenario())
+
+
+def test_auto_concat_discards_render_when_production_is_cancelled_mid_render():
+    """轮询已 commit 后用户仍可删 queued/running 单：拼接渲染中途删单也不能落 composed。"""
+    _run(_bootstrap())
+
+    async def _scenario():
+        client, h = await _client_and_headers()
+        hm, hadm = h["material"], h["admin"]
+        asset_id, _sid, listed = await _order_ready_production(client, h, hook_codes=["7C0E2"])
+        pid = listed[0]["id"]
+        material = await _q_video_asset(client, hm, "渲染中删单拼接段.mp4")
+        out_id = uuid.uuid4()
+        async with dbmod.async_session_factory() as s:
+            prod = await s.get(AssetProduction, uuid.UUID(pid))
+            prod.concat_asset_id = uuid.UUID(material["id"])
+            prod.concat_order = "hook_first"
+            prod.status = PR_QUEUED
+            prod.started_at = datetime.utcnow()
+            s.add(AssetOutput(
+                id=out_id, production_id=prod.id, asset_id=prod.asset_id,
+                kind="doubao_raw", file_key=f"asset/board/{out_id}.mp4",
+                bucket=settings.MINIO_BUCKET_RAW, file_name="已回收钩子.mp4",
+                duration=10.08, resolution="720x1280",
+            ))
+            await s.commit()
+        outcome = {
+            "outputs": [{
+                "production_id": pid, "_inserted": True, "_output_id": str(out_id),
+                "file_key": f"asset/board/{out_id}.mp4", "bucket": settings.MINIO_BUCKET_RAW,
+                "file_name": "已回收钩子.mp4",
+            }],
+            "prods": {pid: prod},
+        }
+        original_render = assets_api._concat_render
+        cancel_status = []
+
+        async def _render_then_cancel(*args, **kwargs):
+            rendered = await original_render(*args, **kwargs)
+            resp = await client.post(f"/api/assets/productions/{pid}/cancel", headers=hadm)
+            cancel_status.append(resp.status_code)
+            return rendered
+
+        operator = (await _rows(User, User.username == ADMIN_USER))[0]
+        async with dbmod.async_session_factory() as s:
+            live_prod = await s.get(AssetProduction, uuid.UUID(pid))
+            outcome["prods"] = {pid: live_prod}
+            with _q_concat_off([]), patch("app.api.assets._concat_render", side_effect=_render_then_cancel):
+                note = await assets_api._auto_concat_recovered(s, outcome, operator=operator)
+
+        assert cancel_status == [200], cancel_status
+        assert note["composed"] == 0 and note["attempted"] == 1, note
+        assert note["results"][0]["result"] == "cancelled", note
+        row = await _row_of(AssetProduction, pid)
+        assert row.status == PR_CANCELLED and row.concat_last_result is None, row.concat_last_result
+        outs = await _rows(AssetOutput)
+        assert len(outs) == 1 and outs[0].kind == "doubao_raw", "真实已回收成片保留，不新增拼接产物"
+        assert await _rows(AuditLog, AuditLog.action == "asset.concat.auto") == []
+        await client.aclose()
+
+    _run(_scenario())
+
+
 def test_dispatch_auto_concat_composes_each_hook_and_lights_the_asset_ready():
     """批 Q 主干：投板点名拼接素材 → 回收到的每支豆包成片自动拼一条、素材推到 ready。
 
@@ -12521,8 +12913,7 @@ def test_function_flags_gate_the_four_endpoints_and_are_reversible():
         assert ex.status_code == 200, ex.text
         with patch("app.services.aivideo_board.is_configured", return_value=False):
             dd = await client.post("/api/assets/productions/dispatch",
-                                   json={"ids": [str(prod.id)], "confirm": True,
-                                         "cross_person_confirm": True}, headers=ho)
+                                   json={"ids": [str(prod.id)], "confirm": True}, headers=ho)
         assert dd.status_code == 400 and "自动投板还没启用" in dd.json()["detail"], dd.text
 
         # ── ⑤ admin 恒过：两列全关也不拦（岗位隔离不拆管理员）──
@@ -12998,7 +13389,7 @@ def test_script_carrier_is_hidden_from_five_rings_and_cannot_bypass_recheck():
             json={"summary_ids": [normal_sid], "n": 1, "script_texts": {normal_sid: carrier_text},
                   "hook_codes": ["7Z903"], "async_mode": False},
             headers=ho)
-        assert not_carrier.status_code == 400 and "不是脚本的生产载体" in not_carrier.json()["detail"]
+        assert not_carrier.status_code == 400 and "不是已定稿脚本的生产载体" in not_carrier.json()["detail"]
 
         # 绕过尝试三：载体的投递正文与过审正文不一致 → 400（审的必须就是投的）
         mismatch = await client.post(
@@ -13146,7 +13537,7 @@ def test_script_batch_retire_soft_deletes_own_and_names_others():
         assert r.status_code == 200, r.text
         by = {x["script_id"]: x for x in r.json()["results"]}
         assert by[mine1["id"]]["ok"] and by[mine2["id"]]["ok"], r.text
-        assert by[theirs["id"]]["ok"] is False and "不是你的" in by[theirs["id"]]["error"], r.text
+        assert by[theirs["id"]]["ok"] is False and "另存为草稿" in by[theirs["id"]]["error"], r.text
         assert "下架 2 条" in r.json()["message"] and "未成 2 条" in r.json()["message"], r.json()["message"]
 
         # 删生效：默认列表不回，显式 state=retired 才回；别人的那条照旧在池子里
@@ -13175,8 +13566,11 @@ def test_script_batch_retire_soft_deletes_own_and_names_others():
 
 
 def test_script_produce_dispatches_to_board_without_model_expansion():
-    """屏 2「投豆包」：已过审的脚本 → 一脚本一单 → 直投板上。不调模型展开、成片照进
-    成片墙（不是试产）；未过审不能投；用别人过审的脚本要先确认（且确认前不烧号）。"""
+    """屏 2「投豆包」：已定稿脚本 → 一脚本一单 → 直投板上，不调模型展开。
+
+    草稿仍拒投；别人已定稿/已过审的脚本无需跨人确认即可投产，
+    实际操作人、脚本作者与候选审核人都保留在审计/归属字段里。
+    """
     _run(_bootstrap())
 
     async def _scenario():
@@ -13189,31 +13583,30 @@ def test_script_produce_dispatches_to_board_without_model_expansion():
             return ([f"7Z5{i:02d}" for i in range(1, n + 1)], [], None)
 
         s = await _mk_script(client, hm, name="要投的脚本")
-        assert (await _finalize(client, hm, s["id"])).status_code == 200
 
         fb = _FakeBoard()
         with _board_off(fb), patch("app.api.assets._take_hook_codes", fake_take), \
                 patch("app.api.assets._call_autoclip", _fake_autoclip()) as expand:
-            # ① 未过审：不能投，也没取号
+            # ① 草稿仍拒投：不取号、不建单，也不伪造人工审核。
             early = await client.post(f"{_SCRIPT_URL}/produce", json={"script_ids": [s["id"]]}, headers=ho)
-            assert early.status_code == 400 and "还没过审" in early.json()["detail"], early.text
+            assert early.status_code == 400 and "还没定稿" in early.json()["detail"], early.text
             assert taken == []
+            assert await _count(AssetProduction) == 0
+            assert [a for a in await _rows(AuditLog, AuditLog.action == "asset.script.direct_ready")] == []
 
-            # ② 管理员过审 → 运营来投＝用了别人过审的脚本：先确认；确认前不建单、不取号
+            assert (await _finalize(client, hm, s["id"])).status_code == 200
+            # ② 管理员过审 → 运营投同事的稿：无需跨人确认，直接建单并取号。
             ap = await client.post(f"{_SCRIPT_URL}/approve", json={"script_ids": [s["id"]]}, headers=ha)
             assert ap.json()["results"][0]["ok"] is True, ap.text
-            cross = await client.post(f"{_SCRIPT_URL}/produce", json={"script_ids": [s["id"]]}, headers=ho)
-            assert cross.status_code == 400 and "替他人过审候选投产" in cross.json()["detail"], cross.text
-            assert taken == [], "跨人确认被拦下的那一次不许烧号"
-
-            # ③ 确认后：一脚本一单，受理即回任务号
-            res = await client.post(
+            cross = await client.post(
                 f"{_SCRIPT_URL}/produce",
-                json={"script_ids": [s["id"]], "board_total": 2, "cross_person_confirm": True},
-                headers=ho)
-            assert res.status_code == 200, res.text
-            body = res.json()
+                json={"script_ids": [s["id"]], "board_total": 2}, headers=ho)
+            assert cross.status_code == 200, cross.text
+            body = cross.json()
             assert taken == [1] and len(body["production_ids"]) == 1
+            assert not {"capacity_hint", "board_capacity", "capacity"} & body.keys(), body
+            assert not {"capacity_hint", "board_capacity", "capacity"} & body["dispatch"].keys(), \
+                body["dispatch"]
             r0 = body["results"][0]
             assert r0["ok"] is True and r0["hook_code"] == "7Z501" and r0["production_id"]
             assert body["dispatch"]["queued"] is True and body["dispatch"]["job_id"]
@@ -13222,7 +13615,22 @@ def test_script_produce_dispatches_to_board_without_model_expansion():
             prod = await _row_of(AssetProduction, uuid.UUID(r0["production_id"]))
             assert prod.prompt_text == _SCRIPT_BODY and prod.prompt_snapshot == _SCRIPT_BODY
             assert prod.board_total == 2 and prod.board_name and prod.is_trial is False
-            assert prod.created_by is not None and prod.hook_code == "7Z501"
+            ho_user = (await _rows(User, User.username == OPERATOR_USER))[0]
+            hm_user = (await _rows(User, User.username == MATERIAL_USER))[0]
+            ha_user = (await _rows(User, User.username == ADMIN_USER))[0]
+            assert prod.created_by == ho_user.id and prod.hook_code == "7Z501"
+            script_row = await _row_of(AssetScript, s["id"])
+            carrier = await _row_of(AssetSummary, script_row.carrier_summary_id)
+            assert script_row.owner_id == hm_user.id, "投产不转移脚本作者"
+            assert carrier.reviewed_by == ha_user.id and carrier.reviewed_at is not None, \
+                "候选审核人不能被直投动作抹掉"
+            order_audits = [a for a in await _rows(AuditLog, AuditLog.action == "asset.produce_order")
+                            if (a.after or {}).get("owner_cross")]
+            order_audit = order_audits[-1]
+            direct = order_audit.after["owner_cross"]["direct_scripts"][0]
+            assert order_audit.operator_id == ho_user.id, "审计人记实际投产人"
+            assert direct["script_id"] == s["id"] and direct["cross"] is True
+            assert direct["owner_id"] == str(hm_user.id) and direct["owner_name"] == "素材专员"
 
             # 后台投板任务跑完：板上建了任务、提示词原样、成片进了成片墙
             job = await _wait_job(client, ho, body["dispatch"]["job_id"])
@@ -13251,11 +13659,265 @@ def test_script_produce_dispatches_to_board_without_model_expansion():
             assert [a for a in await _rows(AuditLog, AuditLog.action == "asset.hook_code.take")
                     if (a.after or {}).get("via") == "script_produce"] == []
 
-        # ⑤ 素材专员没有投产职能 → 403；⑥ 不存在的脚本 → 400
+        # ⑤ 素材专员有关投产职能才可用；关掉即 403；⑥ 不存在的脚本 → 400
+        await _set_flags(MATERIAL_USER, can_produce=False)
         assert (await client.post(
             f"{_SCRIPT_URL}/produce", json={"script_ids": [s["id"]]}, headers=hm)).status_code == 403
         ghost = await client.post(f"{_SCRIPT_URL}/produce", json={"script_ids": [str(uuid.uuid4())]}, headers=ho)
         assert ghost.status_code == 400 and ghost.json()["detail"].startswith("这几条还不能投")
+        await client.aclose()
+
+    _run(_scenario())
+
+
+def test_material_produces_ready_script_without_review_and_keeps_guards():
+    """素材专员定稿直投：无审核职能也无需送审；风险词、草稿、自审旋钮的边界仍保留。"""
+    _run(_bootstrap())
+
+    async def _scenario():
+        from app.models.asset import AssetScript
+
+        client, h = await _client_and_headers()
+        hm = h["material"]
+        await _set_flags(MATERIAL_USER, can_review=False, can_produce=True)
+        taken: List[int] = []
+
+        async def fake_take(n):
+            taken.append(n)
+            start = len(taken)
+            return ([f"7Z6{i:02d}" for i in range(start, start + n)], [], None)
+
+        mine = await _mk_script(client, hm, name="专员定稿直投")
+        assert (await _finalize(client, hm, mine["id"])).status_code == 200
+        risky_ready = await _mk_script(
+            client, hm, name="定稿后词表变严", body=_SCRIPT_BODY + "镜头4：灰外套女孩停下脚步。")
+        assert (await _finalize(client, hm, risky_ready["id"])).status_code == 200
+        draft = await _mk_script(client, hm, name="还没定稿", body=_SCRIPT_BODY + "镜头4：她继续往前走。")
+
+        fb = _FakeBoard()
+        with _board_off(fb), patch("app.api.assets._take_hook_codes", fake_take), \
+                patch("app.api.assets._call_autoclip", _fake_autoclip()) as expand, \
+                patch.object(settings, "ASSET_SELF_PRODUCE_ALLOWED", False):
+            res = await client.post(f"{_SCRIPT_URL}/produce", json={"script_ids": [mine["id"]]}, headers=hm)
+            assert res.status_code == 200, res.text
+            prod = await _row_of(AssetProduction, uuid.UUID(res.json()["results"][0]["production_id"]))
+            assert prod.prompt_text == _SCRIPT_BODY and prod.created_by is not None
+            assert (await _wait_job(client, hm, res.json()["dispatch"]["job_id"]))["status"] == "succeeded"
+            assert expand.call_count == 0
+            assert taken == [1]
+
+            blocked_draft = await client.post(
+                f"{_SCRIPT_URL}/produce", json={"script_ids": [draft["id"]]}, headers=hm)
+            assert blocked_draft.status_code == 400 and "还没定稿" in blocked_draft.json()["detail"]
+            assert taken == [1]
+
+            await _write_lexicon({"block": ["灰外套"]})
+            blocked_risk = await client.post(
+                f"{_SCRIPT_URL}/produce", json={"script_ids": [risky_ready["id"]]}, headers=hm)
+            assert blocked_risk.status_code == 400 and "灰外套" in blocked_risk.json()["detail"], blocked_risk.text
+            assert taken == [1] and await _count(AssetProduction) == 1
+            carrier = (await _row_of(AssetScript, uuid.UUID(risky_ready["id"]))).carrier_summary_id
+            assert carrier is None, "风险词拦在取号与载体创建之前，不该留下待审载体"
+
+            await _write_lexicon({"block": []})
+            from app.api.assets.misc import _ensure_script_carrier
+            async with dbmod.async_session_factory() as s:
+                script_row = await s.get(AssetScript, uuid.UUID(risky_ready["id"]))
+                operator = (await s.execute(select(User).where(User.username == MATERIAL_USER))).scalar_one()
+                carrier = await _ensure_script_carrier(s, script_row, operator=operator)
+                carrier.text = "这是待审载体的旧占位正文，不是定稿脚本正文。"
+                await s.commit()
+            retry = await client.post(
+                f"{_SCRIPT_URL}/produce", json={"script_ids": [risky_ready["id"]]}, headers=hm)
+            assert retry.status_code == 200, retry.text
+            prod2 = await _row_of(AssetProduction, uuid.UUID(retry.json()["results"][0]["production_id"]))
+            assert prod2.prompt_text == risky_ready["body"]
+            assert (await _wait_job(client, hm, retry.json()["dispatch"]["job_id"]))["status"] == "succeeded"
+            assert taken == [1, 1]
+
+        direct_logs = [a for a in await _rows(AuditLog, AuditLog.action == "asset.script.direct_ready")]
+        assert len(direct_logs) == 2
+        assert any((a.after or {}).get("text_changed") is True for a in direct_logs)
+        assert all((a.after or {}).get("via") == "simple_script_direct_produce" for a in direct_logs)
+        audit_before_fields = {
+            "audit_status", "text", "word_count", "reviewed_by", "reviewed_at",
+            "reject_reason", "resubmit_note", "risk_hit",
+        }
+        assert all(audit_before_fields <= set(a.before or {}) for a in direct_logs)
+        assert [a for a in await _rows(AuditLog, AuditLog.action == "asset.summary_review.approve")] == []
+        assert [a for a in await _rows(AuditLog, AuditLog.action == "asset.script.submit")] == []
+
+        human_self = await _mk_script(client, h["operator"], name="人工自审稿", body=_SCRIPT_BODY + "镜头4：她坐到窗边。")
+        assert (await _finalize(client, h["operator"], human_self["id"])).status_code == 200
+        approved = await client.post(
+            f"{_SCRIPT_URL}/approve", json={"script_ids": [human_self["id"]]}, headers=h["operator"])
+        assert approved.json()["results"][0]["ok"] is True, approved.text
+        with patch.object(settings, "ASSET_SELF_PRODUCE_ALLOWED", False):
+            self_blocked = await client.post(
+                f"{_SCRIPT_URL}/produce", json={"script_ids": [human_self["id"]]}, headers=h["operator"])
+        assert self_blocked.status_code == 400 and "自己过审" in self_blocked.json()["detail"], self_blocked.text
+        assert taken == [1, 1] and await _count(AssetProduction) == 2
+        await client.aclose()
+
+    _run(_scenario())
+
+
+def test_script_texts_cannot_bypass_pending_carrier_readiness():
+    """待就绪载体不能绕过定稿直投口的风险复核、自动就绪与独立审计。"""
+    _run(_bootstrap())
+
+    async def _scenario():
+        client, h = await _client_and_headers()
+        ho = h["operator"]
+        s = await _mk_script(client, ho, name="本人待就绪载体", body=_SCRIPT_BODY + "镜头5：他停下脚步。")
+        assert (await _finalize(client, ho, s["id"])).status_code == 200
+        sub = await client.post(f"{_SCRIPT_URL}/submit", json={"script_ids": [s["id"]]}, headers=ho)
+        assert sub.status_code == 200 and sub.json()["results"][0]["ok"] is True, sub.text
+        carrier_id = sub.json()["results"][0]["carrier_summary_id"]
+        carrier_text = (await _row_of(AssetSummary, uuid.UUID(carrier_id))).text
+        refused = await client.post(
+            "/api/assets/produce",
+            json={
+                "summary_ids": [carrier_id], "n": 1, "expand": False,
+                "script_texts": {carrier_id: carrier_text}, "hook_codes": ["7Z703"], "async_mode": False,
+            },
+            headers=ho,
+        )
+        assert refused.status_code == 400 and "生产载体尚未就绪" in refused.json()["detail"], refused.text
+        assert await _count(AssetProduction) == 0
+        assert not [a for a in await _rows(AuditLog, AuditLog.action == "asset.script.direct_ready")]
+        await client.aclose()
+
+    _run(_scenario())
+
+
+def test_script_produce_rereads_carrier_locked_after_manual_review_commit():
+    """人工审核在初次读载体后提交：直投必须锁内重读，使用最新过审正文且不抹审核人。"""
+    _run(_bootstrap())
+
+    async def _scenario():
+        from app.api.assets import misc as misc_mod
+        from app.models.asset import AssetScript
+
+        client, h = await _client_and_headers()
+        ho = h["operator"]
+        s = await _mk_script(client, ho, name="审核与直投竞态", body=_SCRIPT_BODY + "镜头5：他停下脚步。")
+        assert (await _finalize(client, ho, s["id"])).status_code == 200
+        sub = await client.post(f"{_SCRIPT_URL}/submit", json={"script_ids": [s["id"]]}, headers=ho)
+        assert sub.status_code == 200 and sub.json()["results"][0]["ok"] is True, sub.text
+        carrier_id = uuid.UUID(sub.json()["results"][0]["carrier_summary_id"])
+        human_text = _SCRIPT_BODY + "镜头6：这是人工审核提交的最新正文。"
+        original = misc_mod._ensure_script_carrier
+
+        async def review_between_reads(db, script, *, operator):
+            stale = await original(db, script, operator=operator)
+            async with dbmod.async_session_factory() as review_db:
+                carrier = await review_db.get(AssetSummary, carrier_id)
+                reviewer = (await review_db.execute(
+                    select(User).where(User.username == OPERATOR_USER)
+                )).scalar_one()
+                carrier.text = human_text
+                carrier.audit_status = RV_APPROVED
+                carrier.reviewed_by = reviewer.id
+                carrier.reviewed_at = datetime.utcnow()
+                await review_db.commit()
+            return stale
+
+        fb = _FakeBoard()
+        with _board_off(fb), patch.object(misc_mod, "_ensure_script_carrier", review_between_reads), \
+                patch("app.api.assets._take_hook_codes", AsyncMock(return_value=(["7Z704"], [], None))), \
+                patch("app.api.assets._call_autoclip", _fake_autoclip()) as expand:
+            res = await client.post(f"{_SCRIPT_URL}/produce", json={"script_ids": [s["id"]]}, headers=ho)
+            assert res.status_code == 200, res.text
+            assert (await _wait_job(client, ho, res.json()["dispatch"]["job_id"]))["status"] == "succeeded"
+            assert expand.call_count == 0
+
+        prod = await _row_of(AssetProduction, uuid.UUID(res.json()["results"][0]["production_id"]))
+        carrier = await _row_of(AssetSummary, carrier_id)
+        assert prod.prompt_text == human_text
+        assert fb.creates[0]["prompt"] == human_text
+        assert carrier.text == human_text and carrier.audit_status == RV_APPROVED
+        assert carrier.reviewed_by is not None and carrier.reviewed_at is not None
+        assert not [a for a in await _rows(AuditLog, AuditLog.action == "asset.script.direct_ready")]
+        await client.aclose()
+
+    _run(_scenario())
+
+
+def test_script_texts_cannot_bypass_ready_state_and_preserve_ownership():
+    """底层 script_texts 通道也不是后门：草稿/下架拒投；他人脚本无需确认可投且归属留痕。"""
+    _run(_bootstrap())
+
+    async def _scenario():
+        from app.models.asset import SCRIPT_DRAFT, SCRIPT_RETIRED
+
+        client, h = await _client_and_headers()
+        hm, ho, ha = h["material"], h["operator"], h["admin"]
+        hm_user = (await _rows(User, User.username == MATERIAL_USER))[0]
+        ho_user = (await _rows(User, User.username == OPERATOR_USER))[0]
+        ha_user = (await _rows(User, User.username == ADMIN_USER))[0]
+        s = await _mk_script(client, hm, name="同事的定稿", body=_SCRIPT_BODY + "镜头4：她走进屋里。")
+        assert (await _finalize(client, hm, s["id"])).status_code == 200
+        sub = await client.post(f"{_SCRIPT_URL}/submit", json={"script_ids": [s["id"]]}, headers=ho)
+        carrier_id = sub.json()["results"][0]["carrier_summary_id"]
+        carrier_text = (await _row_of(AssetSummary, uuid.UUID(carrier_id))).text
+
+        approved = await client.post(f"{_SCRIPT_URL}/approve", json={"script_ids": [s["id"]]}, headers=ha)
+        assert approved.json()["results"][0]["ok"] is True, approved.text
+
+        # ① 极简脚本直投：同事已定稿/已过审的脚本无需跨人确认即可建单。
+        # 板凭据故意关掉，只验证建单；真实投板链路由专项直投用例覆盖。
+        with patch("app.api.assets._take_hook_codes", AsyncMock(return_value=(["7Z700"], [], None))), \
+                patch("app.services.aivideo_board.is_configured", return_value=False):
+            direct = await client.post(
+                f"{_SCRIPT_URL}/produce", json={"script_ids": [s["id"]]}, headers=ho)
+        assert direct.status_code == 200, direct.text
+        direct_body = direct.json()
+        assert len(direct_body["production_ids"]) == 1
+        assert direct_body["dispatch"]["queued"] is False, "没配板凭据只降级投板，不否定已建生产单"
+        assert not {"capacity_hint", "board_capacity", "capacity"} & direct_body.keys(), direct_body
+        direct_prod = await _row_of(AssetProduction, uuid.UUID(direct_body["production_ids"][0]))
+        assert direct_prod.created_by == ho_user.id
+        assert await _count(AssetProduction) == 1
+        direct_audits = await _rows(AuditLog, AuditLog.action == "asset.script.produce")
+        assert direct_audits[-1].operator_id == ho_user.id
+
+        # ② 完整模式 script_texts 同路投产：无需确认，作者/审核人仍保留。
+        payload = {
+            "summary_ids": [carrier_id], "n": 1, "expand": False,
+            "script_texts": {carrier_id: carrier_text}, "hook_codes": ["7Z701"], "async_mode": False,
+        }
+        bypass = await client.post("/api/assets/produce", json=payload, headers=ha)
+        assert bypass.status_code == 200 and bypass.json()["created"] == 1, bypass.text
+        assert not {"capacity_hint", "board_capacity", "capacity"} & bypass.json().keys(), bypass.json()
+        assert await _count(AssetProduction) == 2
+
+        script_row = await _row_of(AssetScript, s["id"])
+        carrier = await _row_of(AssetSummary, uuid.UUID(carrier_id))
+        assert script_row.owner_id == hm_user.id, "投产不转移脚本作者"
+        assert carrier.reviewed_by == ha_user.id and carrier.reviewed_at is not None, \
+            "候选审核人不能被直投动作抹掉"
+        order_audits = [a for a in await _rows(AuditLog, AuditLog.action == "asset.produce_order")
+                        if (a.after or {}).get("owner_cross")]
+        order_audit = order_audits[-1]
+        direct_meta = order_audit.after["owner_cross"]["direct_scripts"][0]
+        assert order_audit.operator_id == ha_user.id, "审计人记实际投产人"
+        assert direct_meta["script_id"] == s["id"] and direct_meta["cross"] is True
+        assert direct_meta["owner_id"] == str(hm_user.id) and direct_meta["owner_name"] == "素材专员"
+        assert not [a for a in await _rows(AuditLog, AuditLog.action == "asset.script.direct_ready")], \
+            "已人工过审的脚本不再伪装成自动就绪"
+
+        # ③ 状态闸仍在：草稿/下架脚本即使走 script_texts 也不能投产。
+        for state in (SCRIPT_DRAFT, SCRIPT_RETIRED):
+            async with dbmod.async_session_factory() as sess:
+                row = await sess.get(AssetScript, uuid.UUID(s["id"]))
+                row.state = state
+                await sess.commit()
+            refused = await client.post(
+                "/api/assets/produce",
+                json={**payload, "hook_codes": ["7Z702"]}, headers=ho)
+            assert refused.status_code == 400 and "不是已定稿脚本" in refused.json()["detail"], refused.text
+            assert await _count(AssetProduction) == 2
         await client.aclose()
 
     _run(_scenario())
@@ -13879,7 +14541,7 @@ def test_compose_matrix_refuses_every_bad_selection_before_touching_anything():
             mine = (await client.post(MX_PRESETS, json={"name": "8MX别人的私人预设",
                                                         "params": _mx_overlay_params(env["img_id"])},
                                       headers=ho)).json()["id"]
-            await _bad({**base, "overlay_preset_id": mine}, 403, "这是别人的个人预设", headers=hm)
+            await _bad({**base, "overlay_preset_id": mine}, 403, "没有使用这套个人预设的权限", headers=hm)
             await client.request("DELETE", f"{MX_PRESETS}/{pid}", headers=ho)
             await _bad({**base, "overlay_preset_id": pid}, 400, "已停用")
 
@@ -14304,9 +14966,9 @@ def test_overlay_presets_are_scoped_audited_and_never_stored_empty():
         oid_own = own.json()["id"]
         edit_others = await client.put(f"{MX_PRESETS}/{oid_own}",
                                        json={"note": "运营专员想替素材专员改"}, headers=ho)
-        assert edit_others.status_code == 403 and "只能自己改或另存一套" in edit_others.text
+        assert edit_others.status_code == 403 and "没有修改个人预设" in edit_others.text and "另存一套" in edit_others.text
         not_mine = await client.request("DELETE", f"{MX_PRESETS}/{pid}", headers=hm)
-        assert not_mine.status_code == 403 and "删不了" in not_mine.text, not_mine.text
+        assert not_mine.status_code == 403 and "没有停用个人预设" in not_mine.text, not_mine.text
         not_shared = await client.request("DELETE", f"{MX_PRESETS}/{sid}", headers=hm)
         assert not_shared.status_code == 403 and "只有管理员能停" in not_shared.text
         retired = await client.request("DELETE", f"{MX_PRESETS}/{oid_own}", headers=hm)
@@ -14423,10 +15085,10 @@ def test_script_favorites_move_others_scripts_into_my_view():
         d = await _mk_script(client, ho, name="运营还没定稿的", body=_SCRIPT_BODY + "镜头4：运营自己的收尾。")
         assert d["id"] != s["id"] and d["state"] == "draft"
         denied = await client.put(f"{_SCRIPT_URL}/{d['id']}", json={"name": "没收藏时想改名"}, headers=hm)
-        assert denied.status_code == 403 and "不是你的" in denied.text, denied.text
+        assert denied.status_code == 403 and "另存为草稿" in denied.text, denied.text
         await client.put(f"{_SCRIPT_URL}/{d['id']}/favorite", headers=hm)
         denied2 = await client.put(f"{_SCRIPT_URL}/{d['id']}", json={"name": "收藏后想改名"}, headers=hm)
-        assert denied2.status_code == 403 and "不是你的" in denied2.text, denied2.text
+        assert denied2.status_code == 403 and "另存为草稿" in denied2.text, denied2.text
         fork = await client.put(f"{_SCRIPT_URL}/{s['id']}", json={"name": "我另存一份"}, headers=hm)
         assert fork.status_code == 201 and fork.json()["owner_id"] != str(op_id), fork.text
         assert (await _row_of(AssetScript, s["id"])).owner_id == op_id, "派生把原稿归属带走了"
@@ -14740,7 +15402,7 @@ def test_script_produce_reuses_parked_hook_codes():
         assert "没装配号命令" in d0 and "重试没有用" in d0, d0
         assert "我自己贴号" in d0, f"得给一条走得通的出路：{d0}"
         assert "已记在共享台账" not in d0, f"一个号都没取到，不许说烧了号：{d0}"
-        assert "一个号也没烧" in d0, d0
+        assert "共享台账上一个号也没取" in d0, d0
         assert await _count(AssetProduction) == 0, "取号没成不许落生产单"
         assert await _parked(c1) == "", "没取到号，预取位也不该被写脏"
         # 旧路径靠 `_take_hook_codes_audited` 必留一条取号审计，改走预取位后这条纪律不能丢
@@ -14767,7 +15429,7 @@ def test_script_produce_reuses_parked_hook_codes():
             assert r1.status_code == 502, r1.text
             d1 = r1.json()["detail"]
             assert "差 1 个" in d1, d1
-            assert "挂在对应文案的预取位上" in d1 and "不重复烧号" in d1, d1
+            assert "挂在对应文案的预取位上" in d1 and "不重复取号" in d1, d1
             assert "【需要手工贴号:1】" in d1, f"缺口数＝下一枪要贴几个：{d1}"
             assert "重试没有用" not in d1, f"命令是配好的，这一支不该套未配置的话：{d1}"
             assert await _count(AssetProduction) == 0, "缺号那一次同样不落单"
@@ -14927,15 +15589,17 @@ def test_mirror_from_full_mode_produces_latest_approved_text():
 
     旧 bug：script_texts 校验 join `is_shell=true` 只认壳载体——完整模式导入镜像出来的
     稿（载体=真候选，is_shell=false）在极简②整批 400「不是脚本的生产载体」。
-    这条钉三件事：① 镜像稿能投，投的是载体**过审正文**、不调模型展开；
-    ② 没过审时话术说「还没过审」而不是「不是载体」；
-    ③ 审核台「改后通过」换了正文 → 极简再投自动跟到最新过审稿（审的＝投的）。
+    这条钉三件事：① 没过审的 ready 镜像稿可直接投，投的是冻结的脚本正文、不调模型展开；
+    ② 人工审核改正文后，镜像再投自动跟到最新过审稿（审的＝投的）；
+    ③ 无需跨人确认，自动就绪不伪装成人工过审，作者/审核人/实际操作人留痕都保留。
     """
     _run(_bootstrap())
 
     async def _scenario():
         client, h = await _client_and_headers()
         hm, ho = h["material"], h["operator"]
+        hm_user = (await _rows(User, User.username == MATERIAL_USER))[0]
+        ho_user = (await _rows(User, User.username == OPERATOR_USER))[0]
 
         seq = {"n": 0}
 
@@ -14962,31 +15626,24 @@ def test_mirror_from_full_mode_produces_latest_approved_text():
         fb = _FakeBoard()
         with _board_off(fb), patch("app.api.assets._take_hook_codes", fake_take), \
                 patch("app.api.assets._call_autoclip", _fake_autoclip()) as expand:
-            # ① 没过审的镜像稿：话术是「还没过审」，且没烧号——旧 bug 话术「不是脚本的生产载体」不再出现
-            early = await client.post(f"{_SCRIPT_URL}/produce", json={"script_ids": [mid]}, headers=ho)
-            assert early.status_code == 400 and "还没过审" in early.json()["detail"], early.text
-            assert "不是脚本的生产载体" not in early.json()["detail"]
-            assert seq["n"] == 0, "被拦的那一枪不许烧号"
-
-            # ② ③ 审核台过审（用户真路径）→ 镜像稿照投，正文=过审文案，不调展开
-            ap = await client.post(
-                "/api/assets/summaries/review",
-                json={"summary_ids": [sid], "action": "approve"}, headers=ho)
-            assert ap.json()["results"][0]["ok"] is True, ap.text
-
-            res = await client.post(
-                f"{_SCRIPT_URL}/produce",
-                json={"script_ids": [mid], "board_total": 1, "cross_person_confirm": True}, headers=ho)
-            assert res.status_code == 200, res.text
-            pid = res.json()["results"][0]["production_id"]
-            assert pid, res.text
-            prod = await _row_of(AssetProduction, uuid.UUID(pid))
-            assert prod.prompt_text == _X_HOOK and prod.prompt_snapshot == _X_HOOK, prod.prompt_text
+            # ① 没过审的镜像稿：ready 即可直投，按冻结正文投产，没烧冤枉号
+            early = await client.post(f"{_SCRIPT_URL}/produce", json={"script_ids": [mid]}, headers=hm)
+            assert early.status_code == 200, early.text
+            pid0 = early.json()["results"][0]["production_id"]
+            prod0 = await _row_of(AssetProduction, uuid.UUID(pid0))
+            assert prod0.prompt_text == _X_HOOK and prod0.prompt_snapshot == _X_HOOK
+            assert prod0.created_by == hm_user.id
+            assert not {"capacity_hint", "board_capacity", "capacity"} & early.json().keys(), early.json()
             assert expand.call_count == 0, "镜像稿走脚本直投路：不该调模型展开"
-            job = await _wait_job(client, ho, res.json()["dispatch"]["job_id"])
-            assert job["status"] == "succeeded", job
+            job0 = await _wait_job(client, hm, early.json()["dispatch"]["job_id"])
+            assert job0["status"] == "succeeded", job0
+            assert seq["n"] == 1
+            direct_logs = [a for a in await _rows(AuditLog, AuditLog.action == "asset.script.direct_ready")]
+            assert len(direct_logs) == 1 and direct_logs[0].after["via"] == "simple_script_direct_produce"
+            carrier0 = await _row_of(AssetSummary, uuid.UUID(sid))
+            assert carrier0.audit_status == RV_APPROVED and carrier0.reviewed_by is None
 
-            # ④ 改后通过换正文 → 再投跟到最新过审稿（旧镜像正文不参与投递）
+            # ② 人工驳回后「改后通过」换正文 → 镜像稿照投，正文=最新过审文案，不调展开
             rev = await client.post(
                 "/api/assets/summaries/review",
                 json={"summary_ids": [sid], "action": "reject", "reason": "AC门禁要改词"}, headers=ho)
@@ -14997,16 +15654,55 @@ def test_mirror_from_full_mode_produces_latest_approved_text():
                 json={"summary_ids": [sid], "action": "pass_edited", "new_text": edit_text}, headers=ho)
             assert ed.json()["results"][0]["ok"] is True, ed.text
 
+            res = await client.post(
+                f"{_SCRIPT_URL}/produce",
+                json={"script_ids": [mid], "board_total": 1}, headers=ho)
+            assert res.status_code == 200, res.text
+            assert not {"capacity_hint", "board_capacity", "capacity"} & res.json().keys(), res.json()
+            pid = res.json()["results"][0]["production_id"]
+            assert pid, res.text
+            prod = await _row_of(AssetProduction, uuid.UUID(pid))
+            assert prod.prompt_text == edit_text and prod.prompt_snapshot == edit_text, prod.prompt_text
+            assert prod.prompt_text != _X_HOOK
+            assert prod.created_by == ho_user.id, "谁投产记谁"
+            script_row = await _row_of(AssetScript, uuid.UUID(mid))
+            carrier = await _row_of(AssetSummary, uuid.UUID(sid))
+            assert script_row.owner_id == hm_user.id, "投产不转移脚本作者"
+            assert carrier.reviewed_by == ho_user.id and carrier.reviewed_at is not None
+            order_audits = [a for a in await _rows(AuditLog, AuditLog.action == "asset.produce_order")
+                            if (a.after or {}).get("owner_cross")]
+            direct_meta = order_audits[-1].after["owner_cross"]["direct_scripts"][0]
+            assert order_audits[-1].operator_id == ho_user.id, "审计人记实际投产人"
+            assert direct_meta["script_id"] == mid and direct_meta["cross"] is True
+            assert direct_meta["owner_id"] == str(hm_user.id) and direct_meta["owner_name"] == "素材专员"
+            assert expand.call_count == 0, "镜像稿走脚本直投路：不该调模型展开"
+            job = await _wait_job(client, ho, res.json()["dispatch"]["job_id"])
+            assert job["status"] == "succeeded", job
+            assert seq["n"] == 2
+
+            # ③ 再改一次并过审 → 再投仍跟最新过审稿
+            rev2 = await client.post(
+                "/api/assets/summaries/review",
+                json={"summary_ids": [sid], "action": "reject", "reason": "AC门禁二次改词"}, headers=ho)
+            assert rev2.status_code == 200, rev2.text
+            edit_text2 = _X_HOOK[:-1] + "新画面：他把合同折好放进包里。"
+            ed2 = await client.post(
+                "/api/assets/summaries/review",
+                json={"summary_ids": [sid], "action": "pass_edited", "new_text": edit_text2}, headers=ho)
+            assert ed2.json()["results"][0]["ok"] is True, ed2.text
+
             res2 = await client.post(
                 f"{_SCRIPT_URL}/produce",
-                json={"script_ids": [mid], "board_total": 1, "cross_person_confirm": True}, headers=ho)
+                json={"script_ids": [mid], "board_total": 1}, headers=ho)
             assert res2.status_code == 200, res2.text
+            assert not {"capacity_hint", "board_capacity", "capacity"} & res2.json().keys(), res2.json()
             pid2 = res2.json()["results"][0]["production_id"]
             prod2 = await _row_of(AssetProduction, uuid.UUID(pid2))
-            assert prod2.prompt_text == edit_text, prod2.prompt_text
-            assert prod2.prompt_text != _X_HOOK
+            assert prod2.prompt_text == edit_text2, prod2.prompt_text
+            assert prod2.created_by == ho_user.id
             job2 = await _wait_job(client, ho, res2.json()["dispatch"]["job_id"])
             assert job2["status"] == "succeeded", job2
+            assert seq["n"] == 3
 
     _run(_scenario())
 
@@ -15126,3 +15822,291 @@ def test_mirror_twin_adopts_candidate():
         assert row["carrier"]["audit_status"] == "pending"
 
     _run(_scenario())
+
+
+_wall_calls: list = []
+
+
+async def _wall_fake_concat(paths, target, out_path):
+    """墙口用例的 concat_segments 替身（签名与真函数一致：paths/target/out_path）。"""
+    _wall_calls.append({"paths": list(paths), "target": dict(target)})
+    with open(out_path, "wb") as fh:
+        fh.write(b"fake composed mp4 bytes")
+    return None
+
+
+# ═════════════════════════════════════════════════════════════════════════════════════
+#  墙口「转去拼接」＋ 豆包成片当钩子（2026-11-28，接力包 1128-asset-output-compose §5）
+#
+#  设计核心三条（全部读码核过，别当注释删）：
+#  · segments 路径与老三件互斥；顺序＝列表顺序，order 忽略；
+#  · 锚点素材＝第一段能解析出素材者（output 段取它挂的素材）；`stage_compose` 只在
+#    所有段同素材且没有切片段时点亮——跨素材组装替谁宣称完成都是假的；
+#  · 墙口**绝不写** `composed_from_output_id`（回收自动拼的幂等键，写了自动拼漏拼）
+#    和 `compose_meta`（组合导出矩阵按它数格数，写了统计虚高）。
+# ═════════════════════════════════════════════════════════════════════════════════════
+
+def _wall_patched(probe_side_effects):
+    """墙口桩：与老路径用例同一组替身，probe_media 的 side_effect 数量按段数+1 给。"""
+    return (
+        patch("app.api.assets.download_to_file", AsyncMock(return_value=True)),
+        patch("app.services.asset_compose_service.probe_media",
+              AsyncMock(side_effect=probe_side_effects)),
+        patch("app.services.asset_compose_service.concat_segments", _wall_fake_concat),
+        patch("app.api.assets.upload_file_from_path", AsyncMock(return_value=True)),
+    )
+
+
+def test_concat_segments_wall_path_composes_and_never_pollutes_auto_concat():
+    """墙口 segments 路径四件事：output/slice 混拼成功、锚点＝第一段素材、
+    跨素材不点亮 stage_compose、**不写幂等键与统计指纹**。"""
+    _run(_bootstrap())
+
+    VERT = {"duration": 10.08, "width": 720, "height": 1280, "fps": "25/1", "has_audio": True}
+    SLICE_SPEC = {"duration": 6.0, "width": 1280, "height": 720, "fps": "30/1", "has_audio": False}
+    OUT = {"duration": 16.08, "width": 720, "height": 1280, "fps": "25/1", "has_audio": True}
+
+    async def _file_asset(client, hm, name):
+        with patch("app.api.assets.upload_file_from_path", AsyncMock(return_value=True)), \
+             patch("app.api.assets._ffprobe_duration", lambda p: 10.08):
+            resp = await client.post(
+                "/api/assets/upload/batch",
+                files=[("files", (name, VIDEO_BYTES, "video/mp4"))],
+                headers=hm,
+            )
+        assert resp.status_code == 201, resp.text
+        return resp.json()["items"][0]
+
+    async def _seed_output(client, hm, asset_id, *, kind="doubao_raw", name="豆包成片A.mp4"):
+        """造一条成片墙产物（kind=doubao_raw，落 raw 桶 asset/board/）。"""
+        async with dbmod.async_session_factory() as s:
+            row = AssetOutput(
+                asset_id=uuid.UUID(asset_id), kind=kind,
+                file_key=f"asset/board/{name}", file_name=name,
+                bucket=settings.MINIO_BUCKET_RAW, duration=10.08, resolution="720x1280",
+            )
+            s.add(row)
+            await s.commit()
+            return str(row.id)
+
+    async def _seed_slice():
+        async with dbmod.async_session_factory() as s:
+            project = Project(name="墙口拼接项目", created_by=None)
+            s.add(project)
+            await s.flush()
+            episode = Episode(project_id=project.id, title="第1集")
+            s.add(episode)
+            await s.flush()
+            task = SliceTask(episode_id=episode.id, status="completed")
+            s.add(task)
+            await s.flush()
+            out = SliceOutput(task_id=task.id, file_key="slices/w/clip2.mp4",
+                              file_name="clip2.mp4", duration=6.0, resolution="1280x720")
+            s.add(out)
+            await s.commit()
+            return str(out.id)
+
+    async def _scenario():
+        client, h = await _client_and_headers()
+        hm = h["material"]
+        a = await _file_asset(client, hm, "锚点素材.mp4")
+        out_id = await _seed_output(client, hm, a["id"])
+        slice_id = await _seed_slice()
+        _wall_calls.clear()
+
+        # 1) segments=[成片, 切片产物]：锚点＝成片挂的素材 a；第一段决定画幅
+        ps = _wall_patched([VERT, SLICE_SPEC, OUT])
+        with ps[0], ps[1], ps[2], ps[3]:
+            resp = await client.post("/api/assets/concat", json={
+                "segments": [
+                    {"source": "output", "id": out_id},
+                    {"source": "slice", "id": slice_id},
+                ],
+            }, headers=hm)
+        assert resp.status_code == 201, resp.text
+        body = resp.json()
+        assert body["via"] == "wall" and body["order"] is None, body
+        assert body["segments"][0].startswith("成片·"), body
+        assert body["resolution"] == "720x1280", "画幅＝排在最前那段（成片 720x1280）"
+        assert body["asset_id"] == a["id"], "产物必须挂在锚点素材名下"
+        assert _wall_calls and _wall_calls[0]["target"]["width"] == 720
+
+        row = (await _rows(AssetOutput, AssetOutput.kind == "composed"))[-1]
+        assert row.asset_id == uuid.UUID(a["id"])
+        # 防污染双断言：自动拼的幂等键与矩阵的格数指纹，墙口一个都不许写
+        assert row.composed_from_output_id is None, "写了幂等键＝自动拼会漏拼"
+        assert row.compose_meta is None, "写了 compose_meta＝矩阵格数虚高"
+        # 跨素材（成片挂 a + 切片段无归属）→ 不点亮任何素材的 stage_compose
+        asset_row = await _row_of(AssetItem, a["id"])
+        assert asset_row.stage_compose != "success", (
+            "跨素材组装不许替素材宣称 compose 完成"
+        )
+        # 审计：via=wall + 段标签列表（给对账用，不写幂等键）
+        audits = [x for x in await _rows(AuditLog, AuditLog.action == "asset.concat")
+                  if (x.after or {}).get("via") == "wall"]
+        assert len(audits) == 1 and audits[0].after["anchor_asset"] == a["id"]
+        assert audits[0].after["stage_compose_written"] is False
+        assert len(audits[0].after["segments"]) == 2
+
+        # 2) 三段全成片（同素材）→ 点亮 stage_compose 并推 ready；默认名「{素材号}_拼」
+        _wall_calls.clear()
+        ps = _wall_patched([VERT, VERT, VERT, OUT])
+        with ps[0], ps[1], ps[2], ps[3]:
+            resp2 = await client.post("/api/assets/concat", json={
+                "segments": [
+                    {"source": "output", "id": out_id},
+                    {"source": "output", "id": out_id},
+                    {"source": "output", "id": out_id},
+                ],
+            }, headers=hm)
+        assert resp2.status_code == 201, resp2.text
+        body2 = resp2.json()
+        assert body2["stage_compose_written"] is True and len(body2["segments"]) == 3
+        asset_row2 = await _row_of(AssetItem, a["id"])
+        assert asset_row2.stage_compose == "success", "三段同素材，该点亮"
+        assert asset_row2.status == "ready", "拼完该推到 ready"
+        row2 = (await _rows(AssetOutput, AssetOutput.kind == "composed"))[-1]
+        assert row2.file_name and "_拼" in row2.file_name, f"默认名＝素材号_拼：{row2.file_name}"
+
+        # 3) 全是切片产物 → 201＋自动建「拼接补段」锚点素材（asset_outputs.asset_id NOT NULL
+        #    的挂靠要求；按 file_key 幂等）。跨素材 ⇒ 照旧不点亮 stage_compose。
+        _wall_calls.clear()
+        ps3 = _wall_patched([SLICE_SPEC, SLICE_SPEC, OUT])
+        with ps3[0], ps3[1], ps3[2], ps3[3]:
+            r3 = await client.post("/api/assets/concat", json={
+                "segments": [{"source": "slice", "id": slice_id}, {"source": "slice", "id": slice_id}],
+            }, headers=hm)
+        assert r3.status_code == 201, r3.text
+        anchor_id = r3.json()["asset_id"]
+        anchor_row = await _row_of(AssetItem, anchor_id)
+        assert anchor_row.title.startswith("拼接锚点·"), anchor_row.title
+        anchor_batch = (await _rows(AssetBatch, AssetBatch.id == anchor_row.batch_id))[0]
+        assert anchor_batch.name == "拼接补段"
+        assert anchor_row.stage_compose != "success", "跨素材组装不点亮"
+        logs_all = await _rows(AuditLog, AuditLog.action == "asset.concat")
+        logs3 = [x for x in logs_all if (x.after or {}).get("anchor_created")]
+        assert logs3 and logs3[-1].after["anchor_source"] == "auto_batch", (
+            [ {k: (a.after or {}).get(k) for k in ("via", "anchor_created", "anchor_source")}
+              for a in logs_all ] )
+
+        # 4) 交付包/副本不是视频 → 400 点名 kind
+        pkg_id = await _seed_output(client, hm, a["id"], kind="package", name="交付包.zip")
+        r4 = await client.post("/api/assets/concat", json={
+            "segments": [{"source": "output", "id": pkg_id}, {"source": "output", "id": out_id}],
+        }, headers=hm)
+        assert r4.status_code == 400 and "交付包/副本" in r4.json()["detail"], r4.text
+
+        # 5) 两形态混传 → 400；缺参 → 400（都别把垃圾带进 ffmpeg）
+        r5a = await client.post("/api/assets/concat", json={
+            "asset_id": a["id"], "second_source": "asset", "second_id": a["id"],
+            "segments": [{"source": "output", "id": out_id}, {"source": "output", "id": out_id}],
+        }, headers=hm)
+        assert r5a.status_code == 400 and "互斥" in r5a.json()["detail"], r5a.text
+        r5b = await client.post("/api/assets/concat", json={"title": "只有名字"}, headers=hm)
+        assert r5b.status_code == 400 and "参数缺失" in r5b.json()["detail"], r5b.text
+        # 单段也不行（MIN_SEGMENTS=2 同时是引擎护栏）
+        r5c = await client.post("/api/assets/concat", json={
+            "segments": [{"source": "output", "id": out_id}],
+        }, headers=hm)
+        assert r5c.status_code == 400 and "2～3 段" in r5c.json()["detail"], r5c.text
+
+        # 6) 老路径回归：老三件照常（via=legacy），互不干扰
+        _wall_calls.clear()
+        ps = _wall_patched([VERT, SLICE_SPEC, OUT])
+        with ps[0], ps[1], ps[2], ps[3]:
+            r6 = await client.post("/api/assets/concat", json={
+                "asset_id": a["id"], "second_source": "slice", "second_id": slice_id,
+            }, headers=hm)
+        assert r6.status_code == 201, r6.text
+        assert r6.json()["via"] == "legacy" and r6.json()["order"] == "asset_first"
+        old_audits = [x for x in await _rows(AuditLog, AuditLog.action == "asset.concat")
+                      if (x.after or {}).get("via") == "wall"]
+        assert len(old_audits) == 3, "via=wall 的审计应为 3 条（用例 1/2/3），老路径不计入"
+        await client.aclose()
+
+    _run(_scenario())
+
+
+def test_outputs_as_hook_copies_into_hook_prefix_and_rejects_non_video():
+    """as-hook：服务端同桶复制（不落盘不转码）、package/copy 拒、404、重选生成新 key。"""
+    _run(_bootstrap())
+
+    async def _scenario():
+        client, h = await _client_and_headers()
+        hm = h["material"]
+
+        async def _file_asset(client, hm, name):
+            with patch("app.api.assets.upload_file_from_path", AsyncMock(return_value=True)), \
+                 patch("app.api.assets._ffprobe_duration", lambda p: 10.08):
+                resp = await client.post(
+                    "/api/assets/upload/batch",
+                    files=[("files", (name, VIDEO_BYTES, "video/mp4"))],
+                    headers=hm,
+                )
+            assert resp.status_code == 201, resp.text
+            return resp.json()["items"][0]
+
+        a = await _file_asset(client, hm, "钩子来源素材.mp4")
+        async with dbmod.async_session_factory() as s:
+            rows = [
+                AssetOutput(
+                    asset_id=uuid.UUID(a["id"]), kind="doubao_raw",
+                    file_key=f"asset/board/豆包{i}.mp4", file_name=f"豆包{i}.mp4",
+                    bucket=settings.MINIO_BUCKET_RAW, duration=8.0, resolution="720x1280",
+                )
+                for i in (1, 2)
+            ]
+            s.add_all(rows)
+            pkg = AssetOutput(
+                asset_id=uuid.UUID(a["id"]), kind="package",
+                file_key="asset/packages/p.zip", file_name="p.zip",
+                bucket=settings.MINIO_BUCKET_RAW,
+            )
+            s.add(pkg)
+            await s.commit()
+            id1, id2, pkg_id = str(rows[0].id), str(rows[1].id), str(pkg.id)
+
+        copies = []
+
+        class _FakeMinio:
+            def copy_object(self, bucket, key, src):
+                copies.append({"bucket": bucket, "key": key,
+                               "src_bucket": src.bucket_name, "src_key": src.object_name})
+
+        # ⚠️ 所有请求都收在同一个 patch 块里：as-hook 每次调用都会真走 copy_object，
+        # patch 只包第一个请求的话，r2 会拿真客户端去连本机 9000（首跑实测）。
+        with patch("app.api.assets.get_minio_client", lambda: _FakeMinio()):
+            r = await client.post(
+                "/api/assets/outputs/as-hook",
+                json={"output_ids": [id1, id2]}, headers=hm)
+            assert r.status_code == 200, r.text
+            items = r.json()["items"]
+            assert len(items) == 2 and all(x["file_key"].startswith("hook/") for x in items)
+            assert items[0]["file_key"].endswith("豆包1.mp4") and items[0]["duration"] == 8.0
+            assert len(copies) == 2
+            assert copies[0]["src_bucket"] == settings.MINIO_BUCKET_RAW
+            assert copies[0]["src_key"] == "asset/board/豆包1.mp4"
+            assert copies[0]["key"] != copies[1]["key"], "同一批两条各自复制到新 key，不互覆盖"
+
+            # 再点一次同一支 → 生成**新** key（不覆盖上一条）
+            r2 = await client.post("/api/assets/outputs/as-hook", json={"output_ids": [id1]}, headers=hm)
+            assert r2.status_code == 200 and r2.json()["items"][0]["file_key"] != items[0]["file_key"]
+
+            # 负面：package 当不了钩子；不存在的 404；空/超量 400（校验在 copy 前短路）
+            r3 = await client.post("/api/assets/outputs/as-hook", json={"output_ids": [pkg_id]}, headers=hm)
+            assert r3.status_code == 400 and "当不了钩子" in r3.json()["detail"], r3.text
+            r4 = await client.post("/api/assets/outputs/as-hook", json={"output_ids": [str(uuid.uuid4())]}, headers=hm)
+            assert r4.status_code == 404, r4.text
+            r5 = await client.post("/api/assets/outputs/as-hook", json={"output_ids": []}, headers=hm)
+            assert r5.status_code == 400 and "勾选" in r5.json()["detail"], r5.text
+            r6 = await client.post(
+                "/api/assets/outputs/as-hook",
+                json={"output_ids": [id1] * 11}, headers=hm)
+            assert r6.status_code == 400 and "最多加 10 条" in r6.json()["detail"], r6.text
+            # 不写审计：加钩子不是交付动作
+            assert not await _rows(AuditLog, AuditLog.action == "asset.output.as_hook")
+        await client.aclose()
+
+    _run(_scenario())
+
+
