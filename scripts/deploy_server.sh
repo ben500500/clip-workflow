@@ -636,6 +636,19 @@ if [ "${ASSET_STACK_ENABLED}" = "1" ]; then
   COMPOSE_CMD="${COMPOSE_CMD} -f docker-compose.asset.yml"
   log "素材库独立栈已启用：本次 compose 将持续使用 asset overlay"
 fi
+# ⚠️ 一旦显式写 -f，compose 就**不再自动加载**根级 docker-compose.override.yml——163 的
+#    内存限额全写在那份里（clip-autoclip 7g／remotion 3g／ollama 1g／backend 3g…），
+#    旧版脚本用裸 `docker compose` 靠自动加载才带上（现网 clip-backend／clip-frontend 的
+#    compose 标签里确实有它）。改成显式列文件后必须自己补回来，否则下一次重建静默解掉限额。
+#    顺序＝base → override → asset（后者覆盖前者）。DEPLOY_KEEP_OVERRIDE=0 可显式不要。
+if [ "${DEPLOY_KEEP_OVERRIDE:-1}" = "1" ] && ssh $SSH_OPTS "${REMOTE_USER}@${REMOTE_HOST}" \
+     "test -f '${REMOTE_DIR}/docker-compose.override.yml'"; then
+  COMPOSE_CMD="docker compose -f docker-compose.yml -f docker-compose.override.yml"
+  [ "${ASSET_STACK_ENABLED}" = "1" ] && COMPOSE_CMD="${COMPOSE_CMD} -f docker-compose.asset.yml"
+  log "检测到根级 override（内存限额所在），已按 base→override→asset 顺序带上"
+elif [ -f "docker-compose.override.yml" ]; then
+  log "WARN: 服务器上没有根级 override，但本地有——限额只在本地，部署侧不会生效"
+fi
 log "compose 命令: ${COMPOSE_CMD}"
 
 LAST_FILE="$LOCAL_DIR/.deploy_last_commit"

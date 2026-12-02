@@ -365,6 +365,10 @@ async def _apply_compat_migrations():
         ("asset_productions", "board_rgid", "VARCHAR(60)"),
         ("asset_productions", "character_card_key", "VARCHAR(500)"),
         ("asset_productions", "drift_reason", "VARCHAR(500)"),
+        # 免费豆包通道（11-26 定稿免审直投同批）：`cost` 记该单实际成本（免费通道＝0）。
+        # 163 现网早就有这列（information_schema 实测 asset_productions.cost = double precision），
+        # 但仓库里 `models/asset.py` 有列、compat 没有 ⇒ 从干净老库部署会「column does not exist」。
+        ("asset_productions", "cost", "DOUBLE PRECISION"),
         ("asset_outputs", "board_out_url", "VARCHAR(500)"),
         # D-5（11-03 拍板解析费计入成本）：开发库早先已建过 asset_items，新列靠这里兜底
         ("asset_items", "cost_parse", "DOUBLE PRECISION NOT NULL DEFAULT 0"),
