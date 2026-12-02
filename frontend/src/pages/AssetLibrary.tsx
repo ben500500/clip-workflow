@@ -236,23 +236,55 @@ const AssetLibrary: React.FC = () => {
     // 一跳直达按钮也没了（用户口径③「投出去的那条生产单显示完成，成片墙还是看不到」
     // 的现场证据就是这么丢的）。这里统一拍平成数组，判"要不要留意"只看 `error`——
     // 投板的 `note` 是"还在板上跑，不判失败"这类正常状态说明，不是警告。
-    const rawResults = (job.result as { results?: unknown } | null)?.results;
+    const result = (job.result ?? null) as {
+      results?: unknown;
+      created?: unknown;
+      dispatched?: number;
+      errors?: Array<{ id?: string; hook_code?: string; stage?: string; error?: string }>;
+      uncertain?: Array<{ id?: string; hook_code?: string; error?: string }>;
+    } | null;
+    const rawResults = result?.results;
     const rows: Array<{ code?: string; error?: string; note?: string }> = Array.isArray(rawResults)
       ? (rawResults as Array<{ code?: string; error?: string; note?: string }>)
       : rawResults && typeof rawResults === 'object'
         ? Object.values(rawResults as Record<string, { code?: string; error?: string; note?: string }>)
         : [];
+    // 12-02 用户口径「投了一个钩子显示说成功了，但成片里没有」：投板的逐条结果不在
+    // `results` 里——`_execute_dispatch` 落的是 `errors`/`uncertain`（建任务被板子拒绝走
+    // `errors`）。只读 `results` ⇒ 一条失败也看不见，succeeded ＋ done_note
+    // 就被当成「投出去了在等出片」。这里把这两张表并进同一个逐条清单。
+    if (job.kind === 'dispatch' && result) {
+      for (const e of result.errors ?? []) {
+        rows.push({
+          code: e.hook_code || (e.id || '').slice(0, 8),
+          error: `${e.stage ? `[${e.stage}] ` : ''}${e.error || '建任务失败'}`,
+        });
+      }
+      for (const u of result.uncertain ?? []) {
+        rows.push({
+          code: u.hook_code || (u.id || '').slice(0, 8),
+          error: u.error || '状态未知——请到板面核对',
+        });
+      }
+    }
     const bad = rows.filter((r) => r.error);
+    // 投板一张都没建上：此时 done_note（「已挂上板，等出片」）会把人的下一步骗走；
+    // 有 uncertain 时不这么说（状态未知，不能断言没投出去）。
+    const dispatchCreated = Array.isArray(result?.created) ? result.created.length : 0;
+    const dispatchNothing =
+      job.kind === 'dispatch' && dispatchCreated === 0 && !!bad.length && !(result?.uncertain?.length);
     if (job.status === 'succeeded') {
       // 11-10 口径③「投出去的那条生产单显示完成，成片墙还是看不到」：话术权威在后端
       // `ASSET_JOB_DONE_NOTES`（`done_note`），这里只负责把它摆出来＋给一跳直达的页签。
       // 「已完成」只等于**这个动作**跑完：投板跑完＝挂上板，片子还在豆包那边出；
       // 开单跑完＝单建好，还没投。不写这一句，一线就只能自己猜"完成"完成了什么。
-      const note = job.done_note || '';
+      const note = dispatchNothing ? '' : job.done_note || '';
       const target = JOB_DONE_TARGET[job.kind];
       if (bad.length) {
         Modal.warning({
-          title: `「${job.kind_label}」跑完了，但有 ${bad.length} 条要留意`,
+          title: dispatchNothing
+            ? `「${job.kind_label}」一张都没投出去：${bad.length} 条建任务被板子拒绝`
+            : `「${job.kind_label}」跑完了，但有 ${bad.length} 条要留意`,
           width: 560,
           content: (
             <>
@@ -265,6 +297,11 @@ const AssetLibrary: React.FC = () => {
                 ))}
                 {bad.length > 8 && <div style={{ color: '#999' }}>…其余 {bad.length - 8} 条类似</div>}
               </div>
+              {dispatchNothing && (
+                <div style={{ marginTop: 8, color: '#888', fontSize: 12 }}>
+                  这几张单仍停在「待投」，这次没有占到号池、也没有出片；问题排除后回本页重投即可。
+                </div>
+              )}
               {!!note && (
                 <div style={{ marginTop: 8, color: '#888', fontSize: 12 }}>
                   这一步做到了哪一步：{note}
