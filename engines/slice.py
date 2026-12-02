@@ -1758,8 +1758,16 @@ def _build_match_encoder_args(sig, encoder: str, threads: int):
     if vcodec == "h264":
         args = ["-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-threads", str(threads)]
     elif vcodec == "hevc":
+        # 12-02 必修：repeat-headers=1。钩子/片尾由 libx265 重编，而本体是源片
+        # 流拷贝（vendor 编码），两者 SPS/PPS 参数集不同。mp4 只能写一份 hvcC
+        # （取首段），若钩子不带带内参数集，播放器读到接缝处仍按本体的 SPS 解
+        # 钩子 slice → "Duplicate POC in a sequence / Invalid number of merging
+        # MVP candidates" 类错误后整段停播（08f8d7af 实例：10.43s 停住，ffmpeg
+        # 6.1/7.1/9.0 + VideoToolbox 全挂；加 repeat-headers 后同结构 A/B 全解码，
+        # 614/614 帧）。h264 的 libx264
+        # 默认每次 IDR 都带带内 SPS/PPS，所以历史 h264 任务没踩到；x265 默认不带。
         args = ["-c:v", "libx265", "-preset", "veryfast", "-crf", "20", "-threads", str(threads),
-                "-x265-params", "log-level=error"]
+                "-x265-params", "log-level=error:repeat-headers=1"]
     else:
         return None
     if pix_fmt:
