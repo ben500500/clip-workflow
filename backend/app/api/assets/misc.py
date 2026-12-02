@@ -145,7 +145,7 @@ from app.models.asset import (
     gen_batch_code,
 )
 from app.models.audit import AuditLog
-from app.models.material import Episode, Project, SliceOutput, SliceTask, SystemConfig
+from app.models.material import ClipCandidate, Episode, Project, SliceOutput, SliceTask, SystemConfig
 from app.models.models import User
 from app.models.user import UserPreference, UserRole
 from app.services import asset_compose_service as compose
@@ -161,9 +161,12 @@ from app.services.minio_service import (
     download_file,
     download_to_file,
     extra_ca_bundle_path,
+    get_minio_client,
     get_presigned_url,
     upload_file_from_path,
 )
+from minio.commonconfig import CopySource
+from minio.error import S3Error
 from app.services.asset_serializers import (  # noqa: E402 — god file 外移的序列化组
     _serialize_batch,
     _serialize_category,
@@ -176,7 +179,7 @@ import app.services.asset_serializers as _asset_ser  # noqa: E402
 
 from app.api.slice_helpers import _ffprobe_duration
 from app.services.upload_service import validate_file_name
-from app.utils.helpers import utc_iso
+from app.utils.helpers import board_local_iso, utc_iso
 from wechat_download.models import PST_UPLOAD, PT_FAILED, PT_SUCCESS, WechatDlPromptTask
 from wechat_download.provider_registry import ProviderParseError, dispatch_parse
 # 批 J（11-05）：下载原片复用采集侧同一个拉流下载器（断点续传/HLS 都在里面），
@@ -10150,7 +10153,7 @@ async def export_productions(
             "board_name": p.board_name,
             "board_total": p.board_total,
             "board_tag": p.board_tag,
-            "board_date": utc_iso(p.board_date) if p.board_date else None,
+            "board_date": board_local_iso(p.board_date) if p.board_date else None,
             "character_card_key": p.character_card_key,
             # 批 G：json 形态也要能看到挂了几张卡（payload 形态的逐张明细在 payloads[].cards）
             "card_asset_ids": [str(x) for x in (p.card_asset_ids or []) if str(x or "").strip()],
@@ -11883,6 +11886,227 @@ def _compose_brief(o: AssetOutput) -> Optional[Dict[str, Any]]:
     }
 
 
+class OutputsAsHookRequest(BaseModel):
+    """`POST /assets/outputs/as-hook` 的入参：把成片墙选中的豆包成片复制成切片钩子。"""
+
+    output_ids: List[str] = Field(..., description="成片墙勾选的产物 id（1～10 条，顺序＝加入顺序）")
+
+
+@router.post("/assets/outputs/as-hook")
+async def outputs_as_hook(
+    data: OutputsAsHookRequest,
+    current_user: Annotated[User, Depends(require_roles(*_PROD_ROLES))],
+    db: AsyncSession = Depends(get_db),
+):
+    """成片墙勾选的豆包成片 → **复制**进 `hook/` 前缀，返回可直接当切片钩子的 key 列表。
+
+    为什么是「复制」不是「引用」（1128 设计 §4，三条都是读码核过的）：
+    1. `GET /slice/raw-preview` 的白名单只有 badge/hook/subtitle/raw-footage——
+       直接引用 `asset/board/...` 的 key，钩子的悬停预览当场 400；
+    2. 成片墙的「删除」是连桶对象一起删的——引用等于给未来的切片任务埋一颗
+       「某天悄悄下载失败」的雷；
+    3. 钩子在切片时本来就要按成品档位重转一遍，copy 一份（MinIO 服务端复制，
+       不落本机磁盘、不转码）不损画质也不多花时间。
+
+    校验（任一条不过整批不动）：1～10 条、每条存在、有 file_key、
+    `kind ∉ (package, copy)`——交付包/副本不是视频。不写审计：这不是交付动作，
+    也不改任何台账字段（返回的 key 只进前端本页暂存，提交切片时才落库）。
+    失败整批 502 并点名是第几条——半成品的 key 列表对一线毫无意义。
+    """
+    if not data.output_ids:
+        raise HTTPException(status_code=400, detail="请先在成片墙勾选要当钩子的成片")
+    if len(data.output_ids) > 10:
+        raise HTTPException(status_code=400, detail=f"一次最多加 10 条钩子（收到 {len(data.output_ids)}）——分两次来")
+
+    rows: List[AssetOutput] = []
+    for i, raw_id in enumerate(dict.fromkeys(data.output_ids), start=1):
+        row = (
+            await db.execute(
+                select(AssetOutput).where(AssetOutput.id == _as_uuid(raw_id, "output_id"))
+            )
+        ).scalar_one_or_none()
+        if row is None or not row.file_key:
+            raise HTTPException(status_code=404, detail=f"第 {i} 条：成片不存在或没有文件")
+        if row.kind in ("package", "copy"):
+            raise HTTPException(
+                status_code=400,
+                detail=f"第 {i} 条：这是交付包/副本（kind={row.kind}），不是视频，当不了钩子",
+            )
+        rows.append(row)
+
+    client = get_minio_client()
+    target_bucket = settings.MINIO_BUCKET_RAW
+    out: List[dict] = []
+    for i, row in enumerate(rows, start=1):
+        src_bucket = row.bucket or target_bucket
+        safe = "".join(
+            c for c in (row.file_name or f"{str(row.id)[:8]}.mp4") if c not in '/\\:*?"<>|'
+        ).strip() or f"{str(row.id)[:8]}.mp4"
+        hook_key = f"hook/{uuid.uuid4().hex[:16]}_{safe}"
+        try:
+            client.copy_object(target_bucket, hook_key, CopySource(src_bucket, row.file_key))
+        except S3Error as e:
+            logger.warning("as-hook 复制失败（第 %d 条 %s）：%s", i, row.id, e)
+            raise HTTPException(
+                status_code=502,
+                detail=f"第 {i} 条复制没成（{type(e).__name__}）——整批没有加钩子，稍后重试",
+            )
+        out.append({
+            "output_id": str(row.id),
+            "file_key": hook_key,
+            "file_name": safe,
+            "duration": row.duration,
+            "resolution": row.resolution,
+        })
+    return {"items": out, "message": f"已加 {len(out)} 条钩子（复制到 hook/，原成片不受影响）"}
+
+
+@router.get("/assets/slice-history-picker")
+async def slice_history_picker(
+    limit_projects: int = Query(40, ge=1, le=100),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """「转去拼接 · 再加一段」的分组数据源（2026-11-29 用户口径：选择必须按项目分组，
+    切片的**选点历史**与**切片历史**都要能选）。
+
+    一次带回：项目 → 剧集 → ｛切片历史（slice_outputs）、选点历史（clip_candidates）｝。
+    放在素材后端是因为它挂在 `/api/assets/*` 路由下——主前端/asset 前端经共享 nginx
+    都直达这里，前端不再各自打主系统的 /api/dedupe（3100 直连绕行时那口不可达）。
+    数据隔离沿用切片线同一条链（episode→project 逐项目校验，无权按不存在处理＝整组隐藏）。
+    容量口径：按项目的**最近活动**取前 `limit_projects` 个项目；每剧集切片/候选各取最近
+    30/30 条——选择器是挑一段用的，不是全量导出。
+    """
+    # 最近有切片产物的剧集
+    slice_ep_ids = (
+        await db.execute(
+            select(SliceOutput.task_id, SliceTask.episode_id)
+            .join(SliceTask, SliceTask.id == SliceOutput.task_id)
+            .order_by(SliceOutput.created_at.desc())
+            .limit(400)
+        )
+    ).all()
+    cand_ep_ids = (
+        await db.execute(
+            select(ClipCandidate.id, ClipCandidate.episode_id)
+            .order_by(ClipCandidate.created_at.desc())
+            .limit(400)
+        )
+    ).all()
+    ep_ids = {str(eid) for _, eid in slice_ep_ids} | {str(eid) for _, eid in cand_ep_ids}
+    if not ep_ids:
+        return {"groups": [], "message": "还没有切片历史与选点历史"}
+
+    # 剧集 → 项目
+    ep_map = {
+        str(r.id): r
+        for r in (
+            await db.execute(select(Episode).where(Episode.id.in_([uuid.UUID(x) for x in ep_ids])))
+        ).scalars().all()
+    }
+    proj_ids = {str(e.project_id) for e in ep_map.values() if e.project_id is not None}
+    proj_map = {
+        str(r.id): r
+        for r in (
+            await db.execute(select(Project).where(Project.id.in_([uuid.UUID(x) for x in proj_ids])))
+        ).scalars().all()
+    }
+
+    # 逐项目隔离校验（复用切片线同一条链；无权＝整组隐藏）
+    visible: Dict[str, bool] = {}
+    for pid in proj_ids:
+        first_ep = next((e for e in ep_map.values() if str(e.project_id) == pid), None)
+        if first_ep is None:
+            visible[pid] = False
+            continue
+        try:
+            await check_project_access_by_episode(db, first_ep, current_user)
+            visible[pid] = True
+        except HTTPException:
+            visible[pid] = False
+
+    # 组装：项目 → 剧集 → ｛slices, candidates｝
+    groups: Dict[str, dict] = {}
+    for eid, ep in ep_map.items():
+        pid = str(ep.project_id) if ep.project_id is not None else "none"
+        if not visible.get(pid, False):
+            continue
+        proj = proj_map.get(pid)
+        gkey = pid or "none"
+        g = groups.setdefault(
+            gkey,
+            {"project_id": pid, "project_name": (proj.name if proj else None) or "未挂项目", "episodes": []},
+        )
+        ep_entry = {"episode_id": str(ep.id), "episode_title": ep.title or str(ep.id)[:8],
+                    "source_ok": True, "slices": [], "candidates": []}
+        # 源片在库检查（每剧集一次 stat）：选点候选拼的前提是源片还在；切片历史成品段不受影响
+        if ep.source_file_key:
+            try:
+                # 与拼接口同一套桶/键解析（评审 #7：别让 source_ok 与实际可拼性相反）
+                task0 = (
+                    await db.execute(
+                        select(SliceTask)
+                        .where(SliceTask.episode_id == ep.id)
+                        .order_by(SliceTask.created_at.desc())
+                        .limit(1)
+                    )
+                ).scalar_one_or_none()
+                sb = (task0.source_bucket if task0 is not None and task0.source_bucket else "raw-footage")
+                sk = ep.source_file_key
+                if sk.startswith(f"{sb}/"):
+                    sk = sk[len(sb) + 1:]
+                get_minio_client().stat_object(sb, sk)
+            except S3Error:
+                ep_entry["source_ok"] = False
+        if any(str(se) == eid for _, se in slice_ep_ids):
+            so = (
+                await db.execute(
+                    select(SliceOutput)
+                    .join(SliceTask, SliceTask.id == SliceOutput.task_id)
+                    .where(SliceTask.episode_id == ep.id, SliceOutput.file_key.is_not(None))
+                    .order_by(SliceOutput.created_at.desc())
+                    .limit(30)
+                )
+            ).scalars().all()
+            ep_entry["slices"] = [
+                {"id": str(x.id), "label": f"{ep.title or str(ep.id)[:8]}｜{x.file_name or str(x.id)[:8]}",
+                 "duration": x.duration, "resolution": x.resolution, "created_at": utc_iso(x.created_at)}
+                for x in so
+            ]
+        if any(str(ce) == eid for _, ce in cand_ep_ids):
+            cc = (
+                await db.execute(
+                    select(ClipCandidate)
+                    .where(ClipCandidate.episode_id == ep.id)
+                    .order_by(ClipCandidate.created_at.desc())
+                    .limit(30)
+                )
+            ).scalars().all()
+            ep_entry["candidates"] = [
+                {
+                    "id": str(x.id),
+                    "label": f"{ep.title or str(ep.id)[:8]}｜{(x.title or ('候选' + str(x.clip_index or '')))[:36]}",
+                    "duration": (x.adjusted_end - x.adjusted_start) if (x.adjusted_end is not None and x.adjusted_start is not None)
+                                else ((x.end_time - x.start_time) if (x.end_time is not None and x.start_time is not None) else None),
+                    "score": x.score,
+                    "clip_type": x.clip_type,
+                    "created_at": utc_iso(x.created_at),
+                }
+                for x in cc
+            ]
+        if ep_entry["slices"] or ep_entry["candidates"]:
+            g["episodes"].append(ep_entry)
+
+    out = [g for g in groups.values() if g["episodes"]]
+    # 最近活动排序：项目按其剧集最新活动倒序（近似＝按组内最新 created_at）
+    def _latest(g):
+        stamps = [e["slices"][0]["created_at"] for e in g["episodes"] if e["slices"]]
+        stamps += [e["candidates"][0]["created_at"] for e in g["episodes"] if e["candidates"]]
+        return max(stamps) if stamps else ""
+    out.sort(key=_latest, reverse=True)
+    return {"groups": out[:limit_projects], "message": f"带回 {len(out[:limit_projects])} 个项目"}
+
+
 @router.get("/assets/outputs")
 async def list_outputs(
     asset_id: Optional[str] = None,
@@ -12504,7 +12728,7 @@ async def list_inflight_outputs(
             "board_tid": p.board_tid,
             "board_name": p.board_name,
             "board_total": p.board_total or 1,
-            "board_date": utc_iso(p.board_date) if p.board_date else None,
+            "board_date": board_local_iso(p.board_date) if p.board_date else None,
             "board_last_status": p.board_last_status,
             "board_last_check_at": utc_iso(p.board_last_check_at) if p.board_last_check_at else None,
             "attempts": p.attempts or 0,

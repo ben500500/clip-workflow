@@ -1,7 +1,7 @@
 """素材库序列化器（2026-11-13 臃肿度席外移：零行为变化纯剪切）。
 
 从 api/assets.py 外移的 5 个纯序列化函数——只依赖 ORM 模型（含同模块的状态常量）
-与 utc_iso，不碰 db、不读 settings。god file 减行第一步（其余外移组见后续提交）。
+与 utc_iso / board_local_iso，不碰 db、不读 settings。god file 减行第一步（其余外移组见后续提交）。
 
 ⚠️ 需要 misc.py 晚绑定的只有那 8 个 helper（见文件末尾注入表）。凡是 models 层
 就有的常量（MEDIA_VIDEO / PR_*）**一律在这里直接 import**——11-24 踩过一次：
@@ -20,7 +20,7 @@ from app.models.asset import (
     AssetProduction,
     AssetSummary,
 )
-from app.utils.helpers import utc_iso
+from app.utils.helpers import board_local_iso, utc_iso
 
 
 def _serialize_batch(b: AssetBatch) -> dict:
@@ -196,7 +196,7 @@ def _serialize_production(
         # 后台任务板对账字段
         "board_total": p.board_total,
         "board_tag": p.board_tag,
-        "board_date": utc_iso(p.board_date) if p.board_date else None,
+        "board_date": board_local_iso(p.board_date) if p.board_date else None,
         "board_name": p.board_name,
         "board_tid": p.board_tid,
         "board_rgid": p.board_rgid,
