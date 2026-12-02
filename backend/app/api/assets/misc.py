@@ -10426,7 +10426,7 @@ async def dispatch_productions(
     data: DispatchRequest,
     current_user: Annotated[User, Depends(get_current_user)],
     db: AsyncSession = Depends(get_db),
-    _role_gate: User = Depends(require_roles(*_REVIEW_ROLES)),
+    _role_gate: User = Depends(require_roles(*_PROD_ROLES)),
 ):
     """把点名的生产单**真投上企微后台任务板**，轮询出片并回收成片（11-05 批 H）。
 
@@ -10455,6 +10455,7 @@ async def dispatch_productions(
     拒绝的措辞必须把"那我现在怎么办"说清楚——导出 payload 人工投板、投完走回写口记账，
     这条路一直没断。
     """
+    # 角色闸是 _PROD_ROLES（12-02 用户口径：素材专员开通投产职能也能投板）。
     # 试产（2026-11-12）：审核职能（can_review）就能投试产单；正常投板仍要 produce 职能。
     # 2026-11-12 评审先例（require_functions）：职能判定直接读列，不 getattr 兜底。
     is_admin = current_user.role == UserRole.admin.value

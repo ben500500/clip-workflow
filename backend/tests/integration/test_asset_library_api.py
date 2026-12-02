@@ -6965,11 +6965,13 @@ def test_outputs_wall_fields_batch_filter_and_total():
     _run(_scenario())
 
 
-def test_dispatch_needs_confirm_and_only_review_roles():
+def test_dispatch_needs_confirm_and_produce_function():
     """「逐批人工确认」是接口层的闸门，不是前端的按钮：不带 confirm=true 一律 400。
 
-    顺带钉三条同族的纪律：素材专员（material）没资格投、点名点不到就整批不投、
-    一次点太多直接 400 让人分批（限制的是单次后台任务规模，不是每日号池额度）。
+    角色闸是 `_PROD_ROLES`（12-02 口径）：素材专员（material）开通投产职能就能投，
+    真正的门槛是 can_produce——关掉它，任何角色都在职能闸被拒。
+    顺带钉同族的纪律：点名点不到就整批不投、一次点太多直接 400 让人分批
+    （限制的是单次后台任务规模，不是每日号池额度）。
     """
     _run(_bootstrap())
 
@@ -6990,15 +6992,34 @@ def test_dispatch_needs_confirm_and_only_review_roles():
             assert fb.creates == [], "没确认就不许出网"
             assert (await _row_of(AssetProduction, pid)).status == PR_ORDER_READY
 
-            # ② 权限：投递口跟审核口同一套角色（_REVIEW_ROLES），素材专员不行
-            forbidden = await _dispatch(client, hm, [pid])
-            assert forbidden.status_code == 403, forbidden.text
-            assert fb.creates == []
+            # ② 素材专员有投产职能就能投（12-02 口径：投口不再卡 operator/admin）
+            ok_material = await _dispatch(client, hm, [pid])
+            assert ok_material.status_code == 200, ok_material.text
+            assert ok_material.json()["dispatched"] == 1, ok_material.json()
+            assert len(fb.creates) == 1
+            jobs_after_material = await _count(AssetJob)
+
+            # ②b 关掉投产职能：拒的不是角色而是职能，话术要指到「用户管理里开通」
+            from app.models.models import User
+            async def _set_material_produce(flag: bool):
+                async with dbmod.async_session_factory() as s:
+                    row = (await s.execute(
+                        select(User).where(User.username == MATERIAL_USER))).scalar_one()
+                    row.can_produce = flag
+                    await s.commit()
+            await _set_material_produce(False)
+            try:
+                no_produce = await _dispatch(client, hm, [pid])
+                assert no_produce.status_code == 403, no_produce.text
+                assert "投产（挑选、投板）" in no_produce.json()["detail"], no_produce.json()
+                assert len(fb.creates) == 1, "职能闸必须在出网前拒"
+            finally:
+                await _set_material_produce(True)
 
             # ③ 点名的单子不存在 → 整批 400（绝不"投了能找到的那些"）
             ghost = await _dispatch(client, ho, [pid, uuid.uuid4()])
             assert ghost.status_code == 400 and "不存在" in ghost.json()["detail"]
-            assert fb.creates == [], "缺一张就整批不动，否则台账说投了 2 张其实只投了 1 张"
+            assert len(fb.creates) == 1, "缺一张就整批不动，否则台账说投了 2 张其实只投了 1 张"
 
             # ④ 超单批上限 → 400 且提示分批
             old_cap = settings.ASSET_DISPATCH_MAX_PER_CALL
@@ -7012,7 +7033,7 @@ def test_dispatch_needs_confirm_and_only_review_roles():
             # ⑤ ids 为空
             empty = await _dispatch(client, ho, [])
             assert empty.status_code == 400 and "ids 为空" in empty.json()["detail"]
-            assert await _count(AssetJob) == 0, "被拒的提交不进台账"
+            assert await _count(AssetJob) == jobs_after_material, "被拒的提交不进台账"
         await client.aclose()
 
     _run(_scenario())
