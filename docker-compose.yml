@@ -193,7 +193,8 @@ services:
     build:
       context: ./autoclip
       dockerfile: Dockerfile
-      # 默认 ASR 已切 funasr_local(Paraformer-Large)，funasr/torch 必须烤进镜像；
+      # 12-02 起默认 ASR 是千问在线(qwen_platform_asr)，但 funasr/torch 仍必须烤进镜像
+      # ——FunASR 是随时可回滚的本地兜底（见下方 mem_limit 注释里的回滚两步）；
       # 否则任何不带 --build-arg ENABLE_FUNASR=true 的重建都会导致
       # “No module named 'funasr'” ASR 故障（历史上反复发生）。
       args:
@@ -209,8 +210,14 @@ services:
     # （2026-11-18 曾因某次 docker update 手动设 2g 触发 cgroup OOM，
     #  ASR 加载完模型即被杀、选点失败——显式写进 compose 固化，
     #  并禁止再次用 docker update 调小）
-    mem_limit: 7g   # 12-01 由 6g 提：FunASR paraformer-large 常驻 RSS 5365MB，cgroup memory.peak 已顶满 6144MB（events.max 1210，尚未 oom_kill）
-    memswap_limit: 9g   # 配 7g 主限留 2g swap 余量（原 6g＋7g 只有 1g 余量，peak 顶格）
+    # 12-02 由 7g 收到 2g：默认 ASR 已切千问在线（qwen_platform_asr，进程常驻 ~0.5G），
+    # 本地 FunASR 不再加载，腾出主机的 5G 级内存。历史：11-18 手动 2g 触发 cgroup OOM
+    # 是因为当时 FunASR 在容器内加载 5.3G 模型——现在走在线 ASR 不会碰这条线。
+    # ⚠️ 回滚 FunASR（必须同时做，两步缺一即 OOM）：
+    #   .env 里 AUTOCLIP_ASR_METHOD=funasr_local 且 AUTOCLIP_MEM_LIMIT=7g（AUTOCLIP_MEMSWAP_LIMIT=9g）
+    #   然后 docker compose up -d --no-deps autoclip
+    mem_limit: ${AUTOCLIP_MEM_LIMIT:-2g}
+    memswap_limit: ${AUTOCLIP_MEMSWAP_LIMIT:-4g}
     networks:
       - clip-network
     depends_on:
@@ -225,6 +232,12 @@ services:
       DASHSCOPE_API_KEY: ${DASHSCOPE_API_KEY:-}
       API_MODEL_NAME: ${API_MODEL_NAME:-qwen-plus}
       DASHSCOPE_MODE: ${DASHSCOPE_MODE:-compatible}
+      # 千问平台「按量付费」ASR（qwen-audio-3.0-asr-flash，返回词级毫秒时间轴）。
+      # 与 DASHSCOPE_API_KEY 是两套凭据；仅在 AUTOCLIP_ASR_METHOD=qwen_platform_asr
+      # 或单次选点 config.asr_method=qwen_platform_asr 时使用，不影响默认 FunASR。
+      QWEN_ASR_API_KEY: ${QWEN_ASR_API_KEY:-}
+      QWEN_ASR_MODEL: ${QWEN_ASR_MODEL:-qwen-audio-3.0-asr-flash}
+      QWEN_ASR_ENDPOINT: ${QWEN_ASR_ENDPOINT:-https://cn-beijing.maas.qianwenaiapi.com/api/v1/services/aigc/multimodal-generation/generation}
       SERVICE_MODE: api
       # 解耦模式提速：autoclip 多进程选点并发（1=单进程，建议 2~3 发挥并行价值；
       # 需 GPU/内存足够，多进程各自持有 LLM/whisper 实例）

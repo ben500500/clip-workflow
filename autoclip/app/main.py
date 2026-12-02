@@ -274,6 +274,9 @@ def _run_asr(video_path: str, srt_path: Path, api_key: str, method_name: Optiona
     )
     if method == SpeechRecognitionMethod.ALIYUN_SPEECH:
         config.aliyun_access_key = api_key
+    elif method == SpeechRecognitionMethod.QWEN_PLATFORM_ASR:
+        # 千问平台按量付费 ASR：独立 Key，不走 DASHSCOPE_API_KEY
+        config.qwen_platform_api_key = os.getenv("QWEN_ASR_API_KEY", "").strip()
 
     video = Path(video_path)
     if not video.exists():
@@ -384,7 +387,8 @@ async def _run_pipeline(project_id: str, steps: list[int],
                         model_name: Optional[str] = None,
                         llm_provider: Optional[str] = None,
                         llm_failovers: Optional[list] = None,
-                        vision_failovers: Optional[list] = None) -> None:
+                        vision_failovers: Optional[list] = None,
+                        asr_method: Optional[str] = None) -> None:
     proj = projects.get(project_id)
     if not proj:
         return
@@ -435,8 +439,15 @@ async def _run_pipeline(project_id: str, steps: list[int],
             )
             logger.info(f"[project={project_id}] 视觉失败切换链已注入（{len(v_failovers)} 个备用模型）")
 
+        # ASR 引擎解析：单次运行覆盖（后端 config.asr_method）优先，其次环境变量
+        resolved_asr = (asr_method or os.getenv("AUTOCLIP_ASR_METHOD", "aliyun_speech")).strip().lower()
+
         api_key = os.getenv("DASHSCOPE_API_KEY", "").strip()
-        if not api_key:
+        if resolved_asr == "qwen_platform_asr":
+            # 千问平台按量付费 ASR 只认 QWEN_ASR_API_KEY（与 DashScope/Bailian 是两套凭据）
+            if not os.getenv("QWEN_ASR_API_KEY", "").strip():
+                raise RuntimeError("未配置 QWEN_ASR_API_KEY 环境变量，无法使用千问平台 ASR")
+        elif not api_key:
             raise RuntimeError("未配置 DASHSCOPE_API_KEY 环境变量，无法调用阿里云百炼 DashScope")
 
         video_path = proj.get("video_path")
@@ -448,10 +459,16 @@ async def _run_pipeline(project_id: str, steps: list[int],
         srt_path = meta_dir / "subtitle.srt"
 
         # Step 0: ASR 语音识别
-        asr_method = os.getenv("AUTOCLIP_ASR_METHOD", "aliyun_speech").strip().lower()
-        asr_label = {"whisper": "本地 whisper", "aliyun_speech": "阿里云 qwen3-asr-flash"}.get(asr_method, asr_method)
+        asr_label = {
+            "whisper": "本地 whisper",
+            "aliyun_speech": "阿里云 qwen3-asr-flash",
+            "qwen_platform_asr": "千问平台 qwen-audio-3.0-asr-flash",
+            "funasr_local": "本地 FunASR",
+            "mimo_asr": "MiMo ASR",
+        }.get(resolved_asr, resolved_asr)
+        logger.info(f"[project={project_id}] ASR 方式: {resolved_asr}（{asr_label}）")
         _update_progress(proj, "running", 5, f"开始 ASR 语音识别（{asr_label}）")
-        await asyncio.to_thread(_run_asr, video_path, srt_path, api_key)
+        await asyncio.to_thread(_run_asr, video_path, srt_path, api_key, resolved_asr)
         if srt_path.stat().st_size == 0:
             logger.warning(f"[project={project_id}] ASR 未识别到语音内容（视频可能无声音/静音）")
         _update_progress(proj, "running", 20, "ASR 语音识别完成，开始大纲提取")
@@ -670,6 +687,8 @@ async def generate_subtitle(data: SubtitleGenerateRequest):
     asr_method = (data.asr_method or os.getenv("AUTOCLIP_ASR_METHOD", "aliyun_speech") or "aliyun_speech").strip().lower()
     if asr_method == "aliyun_speech" and not api_key:
         raise HTTPException(status_code=400, detail="未配置 DASHSCOPE_API_KEY，无法使用阿里云 ASR；可改用 AUTOCLIP_ASR_METHOD=whisper")
+    if asr_method == "qwen_platform_asr" and not os.getenv("QWEN_ASR_API_KEY", "").strip():
+        raise HTTPException(status_code=400, detail="未配置 QWEN_ASR_API_KEY，无法使用千问平台 ASR")
 
     video_path: Optional[Path] = None
     tmp_dir = Path(tempfile.mkdtemp(prefix="subtitle_"))
@@ -1027,6 +1046,8 @@ class PipelineRun(BaseModel):
     # 失败自动切换链（2026-11-23）：主模型无响应时按序切换；由 backend 组装下发
     llm_failovers: Optional[list] = None
     vision_failovers: Optional[list] = None
+    # ASR 引擎覆盖（来自后端选点 config.asr_method）：None 时回退环境变量 AUTOCLIP_ASR_METHOD
+    asr_method: Optional[str] = None
 
 
 @app.post("/api/v1/pipeline/run")
@@ -1056,6 +1077,7 @@ async def pipeline_run(data: PipelineRun):
         llm_provider=data.llm_provider,
         llm_failovers=data.llm_failovers,
         vision_failovers=data.vision_failovers,
+        asr_method=data.asr_method,
     ))
     return {"ok": True, "project_id": data.project_id}
 

@@ -100,6 +100,11 @@ async def trigger_pipeline(
     vision_failovers = (config or {}).get("vision_failovers")
     if vision_failovers:
         payload["vision_failovers"] = vision_failovers
+    # ASR 引擎覆盖（2026-12-02）：系统设置/请求 config.asr_method 下发到选点引擎，
+    # 用于单次选点切换 ASR（如 qwen_platform_asr），不改容器环境变量默认值
+    asr_method = (config or {}).get("asr_method")
+    if asr_method:
+        payload["asr_method"] = str(asr_method)
     async with httpx.AsyncClient(timeout=30.0) as client:
         try:
             resp = await client.post(url, json=payload)

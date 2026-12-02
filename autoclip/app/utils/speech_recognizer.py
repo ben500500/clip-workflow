@@ -1,9 +1,12 @@
 """
 语音识别工具。
 
-支持两种方式（通过 SpeechRecognitionConfig.method 或环境变量选择）：
-  - aliyun_speech: 阿里云百炼 DashScope qwen3-asr-flash（默认）
+支持以下方式（通过 SpeechRecognitionConfig.method 或环境变量 AUTOCLIP_ASR_METHOD 选择）：
+  - aliyun_speech: 阿里云百炼 DashScope qwen3-asr-flash（默认；只返回整段文本，时间轴靠分段+VAD）
+  - qwen_platform_asr: 千问平台按量付费 qwen-audio-3.0-asr-flash（返回词级毫秒时间轴，按标点/停顿聚合成字幕）
   - whisper: 本地 faster-whisper（CPU 推理，无需 API Key，可离线）
+  - funasr_local: 本地 FunASR（生产默认 Paraformer-Large）
+  - mimo_asr: 小米 MiMo ASR
 """
 import logging
 import subprocess
@@ -26,6 +29,17 @@ logger = logging.getLogger(__name__)
 # 可通过环境变量 AUTOCLIP_ASR_SEGMENT_SECONDS 覆盖。
 SEGMENT_SECONDS = int(os.getenv("AUTOCLIP_ASR_SEGMENT_SECONDS", "270"))
 
+# 千问平台（按量付费）ASR 配置：
+#   - ASR 原生端点必须打「地域域」cn-beijing.maas.qianwenaiapi.com（不是 token-plan 域）
+#   - 单次请求硬上限 300 秒（实测 296s 通过、300.67s 400 空 body），分段取 270s 留余量
+#   - 请求体必须是 input_audio{data:dataURI} + parameters{format,sample_rate} 形态
+QWEN_PLATFORM_ASR_DEFAULT_ENDPOINT = (
+    "https://cn-beijing.maas.qianwenaiapi.com"
+    "/api/v1/services/aigc/multimodal-generation/generation"
+)
+QWEN_PLATFORM_ASR_DEFAULT_MODEL = "qwen-audio-3.0-asr-flash"
+QWEN_PLATFORM_SEGMENT_SECONDS = int(os.getenv("AUTOCLIP_ASR_QWEN_SEGMENT_SECONDS", "270"))
+
 
 class SpeechRecognitionMethod(str, Enum):
     """语音识别方法枚举"""
@@ -33,6 +47,7 @@ class SpeechRecognitionMethod(str, Enum):
     WHISPER = "whisper"
     FUNASR_LOCAL = "funasr_local"
     MIMO_ASR = "mimo_asr"
+    QWEN_PLATFORM_ASR = "qwen_platform_asr"
 
 
 class LanguageCode(str, Enum):
@@ -72,6 +87,9 @@ class SpeechRecognitionConfig:
     # MiMo ASR API Key
     mimo_api_key: Optional[str] = None
 
+    # 千问平台（按量付费）ASR API Key；缺省回退环境变量 QWEN_ASR_API_KEY
+    qwen_platform_api_key: Optional[str] = None
+
 
 class SpeechRecognitionError(Exception):
     """语音识别错误"""
@@ -87,6 +105,7 @@ class SpeechRecognizer:
             SpeechRecognitionMethod.ALIYUN_SPEECH: self._check_aliyun_speech_availability(),
             SpeechRecognitionMethod.WHISPER: self._check_whisper_availability(),
             SpeechRecognitionMethod.FUNASR_LOCAL: self._check_funasr_availability(),
+            SpeechRecognitionMethod.QWEN_PLATFORM_ASR: self._check_qwen_platform_availability(),
         }
 
     def _check_whisper_availability(self) -> bool:
@@ -117,6 +136,16 @@ class SpeechRecognizer:
         except Exception:
             logger.debug("本地 FunASR 未安装（import funasr 失败）")
             return False
+
+    def _qwen_platform_api_key(self) -> str:
+        """解析千问平台（按量付费）ASR Key：config 显式传入优先，其次环境变量。"""
+        return (getattr(self.config, "qwen_platform_api_key", None)
+                or os.getenv("QWEN_ASR_API_KEY")
+                or "").strip()
+
+    def _check_qwen_platform_availability(self) -> bool:
+        """检查千问平台（按量付费）ASR 是否可用（需要 QWEN_ASR_API_KEY）。"""
+        return bool(self._qwen_platform_api_key())
 
     def _extract_audio_from_video(self, video_path: Path, output_dir: Path) -> Path:
         """从视频文件中提取 16kHz 单声道 PCM wav"""
@@ -188,6 +217,8 @@ class SpeechRecognizer:
             return self._generate_subtitle_funasr_local(video_path, output_path, config)
         if config.method == SpeechRecognitionMethod.MIMO_ASR:
             return self._generate_subtitle_mimo_asr(video_path, output_path, config)
+        if config.method == SpeechRecognitionMethod.QWEN_PLATFORM_ASR:
+            return self._generate_subtitle_qwen_platform(video_path, output_path, config)
         raise SpeechRecognitionError(f"不支持的语音识别方法: {config.method}")
 
     @staticmethod
@@ -737,6 +768,230 @@ class SpeechRecognizer:
             err = resp.json().get('error', {}).get('message', resp.text) if 'json' in resp.headers.get('content-type', '') else resp.text
             raise SpeechRecognitionError(f"MiMo ASR API 调用失败: {resp.status_code} - {err}")
 
+    # ---------------- 千问平台（按量付费）qwen-audio-3.0-asr-flash ----------------
+
+    def _qwen_platform_transcribe_audio(self, audio_path: Path,
+                                        config: SpeechRecognitionConfig,
+                                        api_key: str) -> Dict[str, Any]:
+        """调用千问平台 ASR 转写单个 ≤300s 的 wav，返回 {"text", "words"}。
+
+        注意：该端点必须打「地域域」cn-beijing.maas.qianwenaiapi.com；
+        请求体是 input_audio{data:dataURI} + parameters{format,sample_rate}
+        （旧的 {"audio": …} / input.audio 形态一律 400 空 body）。
+        SSE 关闭时整段会合并成一个 sentence，靠 words 的标点/停顿自行切字幕。
+        """
+        import base64
+
+        endpoint = (os.getenv("QWEN_ASR_ENDPOINT")
+                    or QWEN_PLATFORM_ASR_DEFAULT_ENDPOINT).strip()
+        model = (os.getenv("QWEN_ASR_MODEL")
+                 or QWEN_PLATFORM_ASR_DEFAULT_MODEL).strip()
+
+        audio_b64 = base64.b64encode(audio_path.read_bytes()).decode("utf-8")
+        request_data = {
+            "model": model,
+            "input": {
+                "messages": [{
+                    "role": "user",
+                    "content": [{
+                        "type": "input_audio",
+                        "input_audio": {"data": f"data:audio/wav;base64,{audio_b64}"},
+                    }],
+                }]
+            },
+            "parameters": {"format": "wav", "sample_rate": "16000"},
+        }
+        headers = {
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+            "X-DashScope-SSE": "disable",
+        }
+
+        response = requests.post(
+            endpoint,
+            headers=headers,
+            json=request_data,
+            timeout=config.timeout if config.timeout > 0 else 300,
+        )
+        if response.status_code != 200:
+            try:
+                detail = response.json().get("message") or response.text
+            except Exception:
+                detail = response.text
+            raise SpeechRecognitionError(
+                f"千问平台语音识别调用失败: {response.status_code} - {str(detail)[:500]}")
+
+        body = response.json()
+        output = body.get("output") or {}
+        sentence = output.get("sentence") or body.get("sentence") or {}
+
+        words: List[Dict[str, Any]] = []
+        if isinstance(sentence, dict):
+            words = sentence.get("words") or []
+            text = output.get("text") or body.get("text") or sentence.get("text") or ""
+        elif isinstance(sentence, list):
+            for s in sentence:
+                if isinstance(s, dict):
+                    words.extend(s.get("words") or [])
+            text = output.get("text") or body.get("text") or ""
+        else:
+            text = output.get("text") or body.get("text") or ""
+
+        logger.info("千问平台 ASR 完成: %s（%d 词，文本 %d 字）",
+                    audio_path.name, len(words), len(text or ""))
+        return {"text": text or "", "words": words}
+
+    @staticmethod
+    def _qwen_words_to_cues(words: List[Dict[str, Any]], offset: float = 0.0,
+                            max_chars: int = 24, max_duration: float = 6.0,
+                            min_duration: float = 1.0,
+                            pause_break: float = 0.8) -> List[Dict[str, Any]]:
+        """把千问的词级毫秒时间轴聚合成字幕段（中文直接拼接，不插空格）。
+
+        断句优先级：句末标点（。！？…）> 逗号/顿号/分号 + 时长下限 >
+        停顿超过 pause_break 秒 > 超过 max_chars/max_duration。
+        """
+        SENT_END = ("。", "！", "？", "!", "?", "…", "...")
+        SOFT_END = ("，", "、", "；", "：", ",", ";", ":")
+
+        cues: List[Dict[str, Any]] = []
+        buf: List[str] = []
+        start: Optional[float] = None
+        end: Optional[float] = None
+        prev_end: Optional[float] = None
+
+        def flush() -> None:
+            nonlocal buf, start, end
+            text = "".join(buf).strip()
+            if text and start is not None and end is not None and end > start:
+                cues.append({"start": start, "end": end, "text": text})
+            buf = []
+            start = None
+            end = None
+
+        for w in words:
+            try:
+                b = float(w.get("begin_time", 0)) / 1000.0 + offset
+                e = float(w.get("end_time", 0)) / 1000.0 + offset
+            except (TypeError, ValueError):
+                continue
+            token = (w.get("text") or "").strip()
+            punct = (w.get("punctuation") or "").strip()
+            if not token and not punct:
+                continue
+
+            if prev_end is not None and b - prev_end > pause_break:
+                flush()
+            if start is None:
+                start = b
+            if token:
+                buf.append(token)
+            if punct:
+                buf.append(punct)
+            end = e
+            prev_end = e
+
+            joined = "".join(buf)
+            if punct and punct in SENT_END:
+                flush()
+            elif len(joined) >= max_chars:
+                flush()
+            elif end - start >= max_duration:
+                flush()
+            elif punct and punct in SOFT_END and end - start >= min_duration:
+                flush()
+        flush()
+        return cues
+
+    def _generate_subtitle_qwen_platform(self, video_path: Path, output_path: Path,
+                                         config: SpeechRecognitionConfig) -> Path:
+        """千问平台（按量付费）ASR 生成字幕：≤300s 单次、超长自动分段并按偏移拼接。"""
+        if not self.available_methods.get(SpeechRecognitionMethod.QWEN_PLATFORM_ASR):
+            raise SpeechRecognitionError("千问平台语音识别不可用，请配置 QWEN_ASR_API_KEY")
+        api_key = self._qwen_platform_api_key()
+        if not video_path.exists():
+            raise SpeechRecognitionError(f"视频文件不存在: {video_path}")
+
+        try:
+            logger.info(f"开始使用千问平台 ASR 生成字幕: {video_path}")
+            audio_path = self._extract_audio_from_video(video_path, output_path.parent)
+            duration = self._get_media_duration(audio_path)
+            cues: List[Dict[str, Any]] = []
+
+            if duration <= QWEN_PLATFORM_SEGMENT_SECONDS:
+                logger.info("音频时长 %.1fs <= 阈值 %ss，单次转写", duration, QWEN_PLATFORM_SEGMENT_SECONDS)
+                result = self._qwen_platform_transcribe_audio(audio_path, config, api_key)
+                cues = self._qwen_words_to_cues(result.get("words") or [])
+                if not cues and result.get("text"):
+                    cues = [{"start": 0.0, "end": max(duration, 1.0), "text": result["text"]}]
+            else:
+                logger.info("音频时长 %.1fs 超过阈值 %ss，开始分段转写",
+                            duration, QWEN_PLATFORM_SEGMENT_SECONDS)
+                ffmpeg_bin = get_ffmpeg_path()
+                seg_dir = Path(tempfile.mkdtemp(prefix="qwen_asr_seg_", dir=str(output_path.parent)))
+                try:
+                    cmd = [
+                        ffmpeg_bin, "-y", "-i", str(audio_path),
+                        "-f", "segment",
+                        "-segment_time", str(QWEN_PLATFORM_SEGMENT_SECONDS),
+                        "-ac", "1", "-ar", "16000",
+                        str(seg_dir / "seg_%04d.wav"),
+                    ]
+                    result = subprocess.run(cmd, capture_output=True, text=True, timeout=900)
+                    if result.returncode != 0:
+                        raise SpeechRecognitionError(f"音频分段失败: {(result.stderr or '')[-2000:]}")
+
+                    seg_files = sorted(seg_dir.glob("seg_*.wav"))
+                    if not seg_files:
+                        raise SpeechRecognitionError("音频分段失败：未生成任何分段")
+
+                    logger.info("音频已切分为 %d 段: %s", len(seg_files), seg_dir)
+                    cursor = 0.0
+                    success_count = 0
+                    for idx, seg_path in enumerate(seg_files, start=1):
+                        seg_duration = self._get_media_duration(seg_path)
+                        try:
+                            seg_result = self._qwen_platform_transcribe_audio(seg_path, config, api_key)
+                            seg_cues = self._qwen_words_to_cues(
+                                seg_result.get("words") or [], offset=cursor)
+                            if not seg_cues and seg_result.get("text"):
+                                seg_cues = [{
+                                    "start": cursor,
+                                    "end": cursor + max(seg_duration, 1.0),
+                                    "text": seg_result["text"],
+                                }]
+                            cues.extend(seg_cues)
+                            success_count += 1
+                            logger.info(
+                                "千问平台 ASR 第 %d/%d 段完成（%.1fs，起点 %.1fs）",
+                                idx, len(seg_files), seg_duration, cursor)
+                        except Exception as seg_error:  # noqa: BLE001
+                            logger.error("千问平台 ASR 第 %d/%d 段失败: %s", idx, len(seg_files), seg_error)
+                        cursor += seg_duration
+
+                    if success_count == 0:
+                        raise SpeechRecognitionError("千问平台语音识别全部分段失败")
+                    if success_count < len(seg_files):
+                        logger.warning("千问平台 ASR 有 %d 段转写失败，已跳过",
+                                       len(seg_files) - success_count)
+                finally:
+                    shutil.rmtree(seg_dir, ignore_errors=True)
+
+            if not cues:
+                logger.warning("千问平台 ASR 未识别到语音内容（视频可能无声音/静音）")
+            srt_content = self._segments_to_srt(cues) if cues else ""
+            output_path.parent.mkdir(parents=True, exist_ok=True)
+            with open(output_path, "w", encoding="utf-8") as f:
+                f.write(srt_content)
+            logger.info(f"千问平台 ASR 字幕生成成功（{len(cues)} 条）: {output_path}")
+            return output_path
+        except SpeechRecognitionError:
+            raise
+        except Exception as e:  # noqa: BLE001
+            error_msg = f"千问平台语音识别生成字幕时发生错误: {e}"
+            logger.error(error_msg)
+            raise SpeechRecognitionError(error_msg)
+
     def _generate_subtitle_whisper(self, video_path: Path, output_path: Path,
                                    config: SpeechRecognitionConfig) -> Path:
         """使用本地 faster-whisper 生成字幕（CPU 推理，无需 API Key）。
@@ -1193,6 +1448,7 @@ def generate_subtitle_for_video(video_path: Path, output_path: Optional[Path] = 
         "mimo_asr": SpeechRecognitionMethod.MIMO_ASR,
         "whisper": SpeechRecognitionMethod.WHISPER,
         "funasr_local": SpeechRecognitionMethod.FUNASR_LOCAL,
+        "qwen_platform_asr": SpeechRecognitionMethod.QWEN_PLATFORM_ASR,
     }
     method_enum = method_map.get(method_lower, SpeechRecognitionMethod.ALIYUN_SPEECH)
 
