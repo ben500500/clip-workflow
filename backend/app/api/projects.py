@@ -349,6 +349,9 @@ async def list_projects(
             .where(
                 Episode.project_id.in_(project_ids),
                 SliceTask.status.in_(["running", "pending", "processing"]),
+                # 真分片口径（2026-12-03）：只数父行/普通行——分片行由父行代表，
+                # 否则「切片中×4」= 父+3 片，用户误读为 4 个任务在跑
+                SliceTask.parent_task_id.is_(None),
             )
             .group_by(Episode.project_id)
         )).all()

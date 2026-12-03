@@ -14,6 +14,7 @@ Phase 1 上帝类拆分：原「上帝类」slice.py（~2170 行）中的 Pydant
 """
 import asyncio
 import json
+from types import SimpleNamespace
 import logging
 import os
 import re
@@ -67,6 +68,7 @@ from app.api.slice_helpers import (
     build_shard_hook_assignments,
     get_slice_sharding_enabled,
     plan_shards_if_eligible,
+    plan_shards_with_reason,
     recalc_parent_task_status,
 
     SliceRunRequest,
@@ -1696,12 +1698,19 @@ async def run_slice(
             sharding_enabled = await get_slice_sharding_enabled(db)
         except Exception:  # noqa: BLE001
             sharding_enabled = False
-        shard_cutlists = plan_shards_if_eligible(
+        shard_cutlists, shard_reason = plan_shards_with_reason(
             sharding_enabled=sharding_enabled,
             engine=engine,
             data=data,
             remotion_mix_config=slice_task.remotion_mix_config,
             cutlist=cutlist,
+        )
+        # 派发决策日志（评审 P1，可观测）：12-01 曾有 4 条合格任务静默整批跑，
+        # 不可考即因无此日志——每任务一行，任何静默失效都可被巡检捕获。
+        logger.info(
+            "分片决策 task=%s: %s",
+            slice_task.id,
+            f"sharded={len(shard_cutlists)}" if shard_cutlists else f"skipped ({shard_reason})",
         )
         if shard_cutlists and len(shard_cutlists) > 1:
             return await _dispatch_sharded_task(
@@ -2639,6 +2648,120 @@ async def retry_slice_task(
     db.add(new_task)
     await db.flush()
     await db.refresh(new_task)
+
+    # ── 评审 P0（2026-12-03 调度专家）：retry 接分片────────────────────────
+    # 重试从不分片曾让 87 输出的重试白付 ~3 小时（7a2bc60d）。新建任务即父行：
+    # 子行复制其列并按父 cutlist 切块，逐片 _republish_shard（分配表从父行现场
+    # 重算，见该函数注释）；失败 → 父行+全部子行置 failed，不留半套。
+    if engine == "worker" and new_task.cutlist and new_task.cutlist.strip():
+        try:
+            _sharding_on = await get_slice_sharding_enabled(db)
+        except Exception:  # noqa: BLE001
+            _sharding_on = False
+        _retry_shim = SimpleNamespace(
+            target_node_id=None,
+            no_cut=False,
+            output_id=(new_task.source_bucket == "sliced") or None,
+            hook_video_key=new_task.hook_video_key,
+            hook_video_keys=new_task.hook_video_keys,
+            outro_video_key=new_task.outro_video_key,
+            hook_mix_mode=new_task.hook_mix_mode,
+            hook_mix_output_count=new_task.hook_mix_output_count,
+            dual_mix_enabled=bool(
+                new_task.dual_mix_config
+                and json.loads(new_task.dual_mix_config).get("enabled") is True
+            ),
+        )
+        retry_shards, retry_reason = plan_shards_with_reason(
+            sharding_enabled=_sharding_on,
+            engine=engine,
+            data=_retry_shim,
+            remotion_mix_config=new_task.remotion_mix_config,
+            cutlist=new_task.cutlist,
+        )
+        logger.info(
+            "分片决策(重试) task=%s: %s",
+            new_task.id,
+            f"sharded={len(retry_shards)}" if retry_shards else f"skipped ({retry_reason})",
+        )
+        if retry_shards and len(retry_shards) > 1:
+            _episode_row = (
+                await db.execute(select(Episode).where(Episode.id == new_task.episode_id))
+            ).scalar_one_or_none()
+            _src_key = new_task.source_file_key or (
+                _episode_row.source_file_key if _episode_row else None
+            )
+            if not _src_key:
+                raise HTTPException(status_code=400, detail="Episode has no source file")
+            _src_bucket = new_task.source_bucket or settings.MINIO_BUCKET_RAW
+            _k = len(retry_shards)
+            _full_snapshot = new_task.output_clip_ids or {}
+            _children = []
+            for _si, _sc in enumerate(retry_shards, 1):
+                _shard_names = set(parse_cutlist_groups(_sc).keys())
+                _child = SliceTask(
+                    episode_id=new_task.episode_id,
+                    mode=new_task.mode,
+                    cutlist=_sc,
+                    output_clip_ids={n: _full_snapshot[n] for n in _shard_names if n in _full_snapshot},
+                    intervals=None,
+                    dedupe_config=new_task.dedupe_config,
+                    variant_count=new_task.variant_count,
+                    source_bucket=new_task.source_bucket,
+                    source_file_key=new_task.source_file_key,
+                    subtitle_align_mask=new_task.subtitle_align_mask,
+                    vert2horiz_config=new_task.vert2horiz_config,
+                    watermark_config=new_task.watermark_config,
+                    badges_config=new_task.badges_config,
+                    badge_default_width=new_task.badge_default_width,
+                    subtitle_config=new_task.subtitle_config,
+                    subtitle_mask_config=new_task.subtitle_mask_config,
+                    text_overlays_config=new_task.text_overlays_config,
+                    watermark_mask_config=new_task.watermark_mask_config,
+                    remotion_mix_config=None,
+                    cover_image_key=new_task.cover_image_key,
+                    hook_video_key=new_task.hook_video_key,
+                    hook_video_keys=new_task.hook_video_keys,
+                    outro_video_key=new_task.outro_video_key,
+                    hook_mix_mode=new_task.hook_mix_mode,
+                    hook_mix_output_count=None,  # 由 _republish_shard 按分配表长度缩放
+                    hook_position=new_task.hook_position,
+                    dual_mix_config=None,
+                    output_tier=new_task.output_tier,
+                    parent_task_id=new_task.id,
+                    shard_index=_si,
+                    shard_total=_k,
+                    status="pending",
+                    progress=0.0,
+                )
+                db.add(_child)
+                _children.append(_child)
+            await db.flush()
+            new_task.status = "running"
+            new_task.progress = 0.0
+            if not new_task.started_at:
+                new_task.started_at = datetime.utcnow()
+            for _child in _children:
+                _ok = await _republish_shard(
+                    db, _child, _episode_row, _src_key, _src_bucket
+                )
+                if not _ok:
+                    for _c in _children:
+                        _c.status = "failed"
+                        _c.error_message = "分片重试发布失败"
+                        _c.completed_at = datetime.utcnow()
+                    new_task.status = "failed"
+                    new_task.error_message = "分片重试发布失败，请检查 Redis 连接"
+                    new_task.completed_at = datetime.utcnow()
+                    await db.commit()
+                    raise HTTPException(status_code=500, detail="分片重试发布失败，请检查 Redis 连接")
+            await db.commit()
+            return SliceRunResponse(
+                task_id=str(new_task.id),
+                engine="worker",
+                message=f"重试已按 {len(retry_shards)} 个分片并行派发（父任务 {new_task.id}），完成后自动聚合",
+                fallback_whole_video=False,
+            )
 
     # Remotion 任务重试：沿用渲染管线（2026-11-21 SRE P2-2 落地 + bb85a0c0 实测教训：
     # 此前 retry 一律走 ffmpeg 分发，remotion_mix_config 残留但增强静默丢失，

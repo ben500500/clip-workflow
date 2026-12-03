@@ -1314,8 +1314,53 @@ def build_shard_hook_assignments(
     return assignments, ns
 
 
+def plan_shards_with_reason(*, sharding_enabled, engine, data, remotion_mix_config, cutlist):
+    """准入判定+原因（docs/1128 派发决策可观测，评审 P1）：返回 (shards|None, reason)。
+
+    shards 为 None 时 reason 给出未分片原因（用于派发决策日志——12-01 曾有 4 条
+    合格任务静默整批跑，不可考即因无此日志）。
+    """
+    reason = None
+    shards = None
+    if not sharding_enabled:
+        reason = "分片旋钮关闭"
+    elif engine != "worker":
+        reason = f"引擎 {engine} 非 worker"
+    elif data.target_node_id:
+        reason = "指定节点直投（分片排除）"
+    elif data.no_cut:
+        reason = "no_cut 整片转换"
+    elif data.output_id:
+        reason = "成品再剪辑"
+    elif (data.hook_mix_mode or "") == "combine":
+        reason = "combine 钩子链（跨片缓存不可复用）"
+    elif data.dual_mix_enabled:
+        reason = "双批混拼"
+    elif remotion_mix_config:
+        reason = "Remotion 增强混剪"
+    else:
+        n_groups = len(parse_cutlist_groups(cutlist))
+        if n_groups < 2:
+            reason = "组数<2"
+        else:
+            has_multi_hook = bool(
+                (data.hook_video_key or data.hook_video_keys)
+                and data.hook_mix_output_count and data.hook_mix_output_count > 1
+            )
+            workload = max(n_groups, data.hook_mix_output_count or 0) if has_multi_hook else n_groups
+            k = min(SHARD_MAX_K, -(-workload // SHARD_MAX_OUTPUTS))
+            if k < 2:
+                reason = f"工作量 {workload} 不足阈值 {SHARD_MAX_OUTPUTS}×2"
+            else:
+                shards = split_cutlist_groups(cutlist, k)
+                validate_shard_cutlists(cutlist, shards)
+    if shards is None and not reason:
+        reason = "未知"
+    return shards, reason
+
+
 def plan_shards_if_eligible(*, sharding_enabled, engine, data, remotion_mix_config, cutlist):
-    """真分片准入判定：返回分片 cutlist 列表（k≥2），不合格返回 None。
+    """真分片准入判定（兼容包装）：返回分片 cutlist 列表（k≥2），不合格返回 None。
 
     二期起钩子任务可分片（docs/1128-v2 二期）：random/sequential 走后端预排
     --hook-assignments（build_shard_hook_assignments）；combine（任务级钩子链缓存
@@ -1325,27 +1370,10 @@ def plan_shards_if_eligible(*, sharding_enabled, engine, data, remotion_mix_conf
     总数 N（钩子 ×100 任务的组数常 <31，按组数算会漏掉它们）。k = min(SHARD_MAX_K,
     ceil(工作量/SHARD_MAX_OUTPUTS))，且要求组数≥2（组级切分的前提），k≥2 才分片。
     """
-    if not sharding_enabled or engine != "worker":
-        return None
-    if data.target_node_id or data.no_cut or data.output_id:
-        return None
-    if (data.hook_mix_mode or "") == "combine" or data.dual_mix_enabled:
-        return None
-    if remotion_mix_config:
-        return None
-    n_groups = len(parse_cutlist_groups(cutlist))
-    if n_groups < 2:
-        return None
-    has_multi_hook = bool(
-        (data.hook_video_key or data.hook_video_keys)
-        and data.hook_mix_output_count and data.hook_mix_output_count > 1
+    shards, _reason = plan_shards_with_reason(
+        sharding_enabled=sharding_enabled, engine=engine, data=data,
+        remotion_mix_config=remotion_mix_config, cutlist=cutlist,
     )
-    workload = max(n_groups, data.hook_mix_output_count or 0) if has_multi_hook else n_groups
-    k = min(SHARD_MAX_K, -(-workload // SHARD_MAX_OUTPUTS))
-    if k < 2:
-        return None
-    shards = split_cutlist_groups(cutlist, k)
-    validate_shard_cutlists(cutlist, shards)
     return shards
 
 
