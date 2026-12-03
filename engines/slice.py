@@ -5806,6 +5806,11 @@ def main():
     elif outro_path_arg:
         print("警告: 片尾视频文件不存在，跳过片尾拼接", file=sys.stderr)
     chain_cache_dir = None
+    # 钩子任务级缓存目录（2026-12-03 task #109，sequential/random/分配表模式）：
+    # 同任务内同一钩子的转码参数严格恒定（tier 几何/fps/sar/pix/vf/af/p_threads/
+    # encoder/bgm/_match_args 均在成品外确定）→ 每钩编一次、复用拷贝；
+    # 目录在任务输出目录父级下，随任务目录级联清理，finally 再兜底 rmtree。
+    hook_cache_dir = None
     # 钩子视频：--hook 可重复传入多个路径（文件夹方式，切片时按顺序循环取用）。
     # 过滤出不存在的文件，保留有效钩子列表。
     hook_paths = [h for h in (args.hook or []) if os.path.isfile(h)]
@@ -5864,10 +5869,11 @@ def main():
         for i in range(hook_mix_output_count):
             gk = group_keys[i % len(group_keys)]
             assignments.append((gk, i // len(group_keys) + 1))
-        # random 模式：预先为每个输出随机选一个钩子（变体间尽量不同）
+        # random 模式：预先为每个输出随机选一个钩子下标（变体间尽量不同）。
+        # 2026-12-03 task #109：由存路径改为存下标——下标同时是任务级缓存的键。
         preselected_hooks = []
         if use_multi_output and hook_mix_mode == "random":
-            preselected_hooks = [random.choice(hook_paths) for _ in range(len(assignments))]
+            preselected_hooks = [random.randrange(len(hook_paths)) for _ in range(len(assignments))]
         # 真分片二期：后端预排的显式钩子分配表（docs/1128-v2）。提供时完全取代
         # random.choice / sequential round-robin——跨片多样性与覆盖由后端保证，
         # 引擎只消费；长度/类型不符即 fail-fast（退出码 2），绝不静默回退随机。
@@ -5904,6 +5910,11 @@ def main():
         _stage_lock = _threading.Lock()
         _emitted_stages = set()
         _state = {"completed": 0}
+        # 钩子缓存：hook_idx -> (cached_path, hook_dur) + per-key 构建锁
+        #（P>1 并发命中同一未构建钩子时，锁内双检防重复编码/互相覆盖）
+        hook_cache_map = {}
+        hook_cache_locks = {}
+        _hook_cache_tl = _threading.Lock()
 
         def _completed():
             with _stage_lock:
@@ -5918,6 +5929,7 @@ def main():
             _stage(msg)
 
         def _process_one(idx, name_key, variant):
+            nonlocal hook_cache_dir
             # 钩子视频按顺序循环取用（round-robin）：每个输出依次取下一个钩子，
             # 取完一轮再从第一个开始，确保所有钩子都被用到、且不会饿死末尾钩子。
             group = groups[name_key]
@@ -6007,38 +6019,65 @@ def main():
                             hook_dur = combine_hook_dur
                             print(f"钩子拼接[combine 缓存复用]: (总时长 {hook_dur:.3f}s) -> 切片 '{name}'", file=sys.stderr)
                     else:
-                        # sequential 或 random：取一个钩子作为片头
+                        # sequential 或 random：取一个钩子作为片头。
+                        # 三分支统一产出 hook_idx（下标），随后走任务级缓存
+                        #（2026-12-03 task #109）：同任务同一钩子只编码一次，
+                        # 其余成品从缓存拷贝 part_0（免重编码，墙钟大头）。
                         if hook_assignments is not None:
                             # 真分片二期：消费后端预排的显式分配表（对齐 assignments 序）
-                            hook_path = hook_paths[hook_assignments[idx] % len(hook_paths)]
-                            print(f"钩子拼接[分配表 {hook_assignments[idx]}]: {os.path.basename(hook_path)} -> 切片 '{name}'", file=sys.stderr)
+                            hook_idx = hook_assignments[idx] % len(hook_paths)
                         elif hook_mix_mode == "random" and len(hook_paths) > 1:
                             if use_multi_output:
-                                # 使用预先随机选好的钩子（每个输出一个，变体间尽量不同）
-                                hook_path = preselected_hooks[idx]
-                                print(f"钩子拼接[random 变体 {variant}]: {os.path.basename(hook_path)} -> 切片 '{name}'", file=sys.stderr)
+                                # 使用预先随机选好的钩子下标（每个输出一个，变体间尽量不同）
+                                hook_idx = preselected_hooks[idx]
                             else:
-                                hook_path = random.choice(hook_paths)
-                                print(f"钩子拼接[random]: {os.path.basename(hook_path)} -> 切片 '{name}'", file=sys.stderr)
+                                hook_idx = random.randrange(len(hook_paths))
                         else:
                             # 顺序循环取用：从钩子文件夹中依次取一个钩子视频作为片头，
                             # 用完一轮后回到第一个（round-robin），保证所有钩子都被用到。
-                            hook_path = hook_paths[idx % len(hook_paths)]
-                        hook_dur = ffprobe_duration(hook_path) or 0.0
+                            hook_idx = idx % len(hook_paths)
+                        hook_path = hook_paths[hook_idx]
+                        # ── 任务级缓存（全局锁建目录/per-key 锁构建 + 双检 + 原子落盘）──
+                        # 目录创建必须在全局锁内：per-key 锁各自独立，两个首编线程
+                        # 会各自 mkdtemp 出两个目录，finally 只能删掉变量指向的那个
+                        # （12-03 并发回归实测抓到，残留一个 hookcache_ 目录）。
+                        with _hook_cache_tl:
+                            if hook_cache_dir is None:
+                                hook_cache_dir = tempfile.mkdtemp(
+                                    prefix="hookcache_",
+                                    dir=os.path.dirname(os.path.abspath(args.output_dir)) or None,
+                                )
+                            _cache_lock = hook_cache_locks.setdefault(hook_idx, _threading.Lock())
+                        with _cache_lock:
+                            _ent = hook_cache_map.get(hook_idx)
+                            if _ent is None:
+                                hook_dur = ffprobe_duration(hook_path) or 0.0
+                                hook_w = tier_w or 1280
+                                hook_h = tier_h or 720
+                                hook_fps = _fps_value(tier_fps) if tier_fps else 25.0
+                                hook_vf = (
+                                    f"scale={hook_w}:{hook_h}:force_original_aspect_ratio=increase,"
+                                    f"crop={hook_w}:{hook_h},fps={hook_fps:.3f},setsar={_src_sar},format={_src_pix}"
+                                )
+                                if vf:
+                                    hook_vf = f"{hook_vf},{vf}"
+                                cached = os.path.join(hook_cache_dir, f"hook_{hook_idx}.mp4")
+                                building = os.path.join(
+                                    hook_cache_dir,
+                                    f".building.{hook_idx}.{os.getpid()}.{_threading.get_ident()}.mp4",
+                                )
+                                _stage(f"钩子转码（{os.path.basename(hook_path)} {hook_dur:.1f}s）")
+                                slice_segment(hook_path, 0.0, hook_dur, building,
+                                              vf=hook_vf, af=af, threads=p_threads, encoder=encoder,
+                                              bgm=bgm_audio, enc_args_override=_match_args)
+                                os.replace(building, cached)
+                                hook_cache_map[hook_idx] = (cached, hook_dur)
+                                print(f"钩子缓存[构建 {hook_idx}]: {os.path.basename(hook_path)} (时长 {hook_dur:.3f}s)", file=sys.stderr)
+                            else:
+                                cached, hook_dur = _ent
+                                print(f"钩子缓存[命中 {hook_idx}]: {os.path.basename(cached)} (时长 {hook_dur:.3f}s)", file=sys.stderr)
                         hook_part = os.path.join(tmp, "part_0.mp4")
-                        hook_w = tier_w or 1280
-                        hook_h = tier_h or 720
-                        hook_fps = _fps_value(tier_fps) if tier_fps else 25.0
-                        hook_vf = (
-                            f"scale={hook_w}:{hook_h}:force_original_aspect_ratio=increase,"
-                            f"crop={hook_w}:{hook_h},fps={hook_fps:.3f},setsar={_src_sar},format={_src_pix}"
-                        )
-                        if vf:
-                            hook_vf = f"{hook_vf},{vf}"
-                        _stage(f"钩子转码（{os.path.basename(hook_path)} {hook_dur:.1f}s）")
-                        slice_segment(hook_path, 0.0, hook_dur, hook_part,
-                                      vf=hook_vf, af=af, threads=p_threads, encoder=encoder,
-                                      bgm=bgm_audio, enc_args_override=_match_args)
+                        shutil.copyfile(cached, hook_part)
                         print(f"钩子拼接: {os.path.basename(hook_path)} (时长 {hook_dur:.3f}s) -> 切片 '{name}'", file=sys.stderr)
                     if hook_position == "tail":
                         # 片尾模式：钩子暂存，本体各段拼完后再追加到末尾（[封面][本体][钩子]）
@@ -6263,6 +6302,10 @@ def main():
 
         print("PROGRESS:100")
     finally:
+        # 清理钩子任务级缓存目录（正常由任务目录级联清理，这里兜底防残留；
+        # 含崩溃残留的 .building.* 半成品——同目录 rmtree 一并带走）
+        if hook_cache_dir and os.path.isdir(hook_cache_dir):
+            shutil.rmtree(hook_cache_dir, ignore_errors=True)
         # 清理 combine 钩子链任务级缓存目录（正常由任务目录级联清理，这里兜底防残留）
         if chain_cache_dir and os.path.isdir(chain_cache_dir):
             shutil.rmtree(chain_cache_dir, ignore_errors=True)
