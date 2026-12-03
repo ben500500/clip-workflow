@@ -1275,9 +1275,9 @@ async def _dispatch_sharded_task(
             shard.hook_mix_output_count,
             shard.hook_position,
             data.priority,
-            None,  # target_node_id：分片全走公共流（v2 §2）
-            json.dumps(shard_assign) if shard_assign is not None else None,  # 钩子分配表
-            bool(shard.hook_transition_enabled),
+            target_node_id=None,  # 分片全走公共流（v2 §2）
+            hook_assignments=json.dumps(shard_assign) if shard_assign is not None else None,
+            hook_transition_enabled=bool(shard.hook_transition_enabled),
         )
         if not ok:
             break
@@ -1374,8 +1374,9 @@ async def _dispatch_slice_task(
             data.hook_mix_output_count,
             data.hook_position,
             data.priority,
-            data.target_node_id,
-            data.hook_transition_enabled,
+            target_node_id=data.target_node_id,
+            # hook_assignments：普通路径无显式分配表（只有分片路径预排）
+            hook_transition_enabled=data.hook_transition_enabled,
         )
 
         if not published:
@@ -1904,13 +1905,31 @@ async def get_slice_outputs(
     if episode:
         await check_project_access_by_episode(db, episode, current_user)
 
-    # Get outputs
-    outputs_result = await db.execute(
-        select(SliceOutput)
-        .where(SliceOutput.task_id == tid)
-        .order_by(SliceOutput.created_at.asc())
-    )
-    outputs = outputs_result.scalars().all()
+    # 真分片（docs/1128-v2 §4.2）：SliceOutput 外键挂分片行，父行只持有聚合
+    # 字段不持有成品。读取侧按分片序聚合，否则父行预览页成品列表恒为空。
+    shard_ids = (
+        await db.execute(
+            select(SliceTask.id)
+            .where(SliceTask.parent_task_id == tid)
+            .order_by(SliceTask.shard_index.asc())
+        )
+    ).scalars().all()
+    if shard_ids:
+        outputs = []
+        for sid in shard_ids:
+            outputs_result = await db.execute(
+                select(SliceOutput)
+                .where(SliceOutput.task_id == sid)
+                .order_by(SliceOutput.created_at.asc())
+            )
+            outputs.extend(outputs_result.scalars().all())
+    else:
+        outputs_result = await db.execute(
+            select(SliceOutput)
+            .where(SliceOutput.task_id == tid)
+            .order_by(SliceOutput.created_at.asc())
+        )
+        outputs = outputs_result.scalars().all()
 
     # Generate presigned URLs for each output
     result_list = []
@@ -2450,10 +2469,8 @@ async def _republish_shard(db: AsyncSession, shard: SliceTask, episode: Episode,
         shard.hook_mix_mode,
         shard.hook_mix_output_count,
         shard.hook_position,
-        None,  # priority
-        None,  # target_node_id：公共流
-        hook_assignments_json,
-        bool(shard.hook_transition_enabled),
+        hook_assignments=hook_assignments_json,
+        hook_transition_enabled=bool(shard.hook_transition_enabled),
     )
 
 
@@ -2689,8 +2706,7 @@ async def retry_slice_task(
             getattr(task, "hook_mix_mode", None),
             getattr(task, "hook_mix_output_count", None),
             getattr(task, "hook_position", None),
-            None,  # 重试沿用默认 priority
-            bool(getattr(task, "hook_transition_enabled", False)),
+            hook_transition_enabled=bool(getattr(task, "hook_transition_enabled", False)),
         )
 
         if not published:

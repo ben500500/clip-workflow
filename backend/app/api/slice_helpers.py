@@ -1521,6 +1521,9 @@ async def _publish_to_worker(
     # 否则走公共 Stream（由任意匹配标签的节点消费，与旧行为一致）
     target_node_id: Optional[str] = None,
     # 钩子显式分配表（真分片二期，后端预排；JSON 字符串，Worker 原样透传引擎）
+    *,
+    # ↓↓ 2026-12-03 起 keyword-only：位置传参曾把 hook_transition_enabled (bool)
+    # 错位进 hook_assignments (str) 槽（12-03 事故：payload 解码失败任务静默不出片）
     hook_assignments: Optional[str] = None,
     # 外部素材接缝转场开关（用户自主控制，默认关）
     hook_transition_enabled: bool = False,
